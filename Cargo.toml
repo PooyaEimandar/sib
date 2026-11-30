@@ -35,7 +35,6 @@ path = "src/lib.rs"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-arc-swap = { version = "1.9.3", optional = true, default-features = false }
 async-trait = { version = "0.1.92", optional = true, default-features = false }
 bytemuck = { version = "1.25.2", optional = true, default-features = false, features = [
     "derive",
@@ -202,11 +201,9 @@ net-file-server = [
 ]
 net-kafka-cli = ["futures-lite", "rdkafka", "tokio-util"]
 net-h1-server = [
-    "arc-swap",
     "async-trait",
     "boring",
     "bytes",
-    "dashmap",
     "heapless",
     "http",
     "httparse",
@@ -218,7 +215,6 @@ net-h1-server = [
 net-h2-server = [
     "async-trait",
     "bytes",
-    "dashmap",
     "futures-lite",
     "h2",
     "heapless",
@@ -234,7 +230,6 @@ net-h2-server = [
 net-h3-server = [
     "async-trait",
     "bytes",
-    "dashmap",
     "futures-lite",
     "h3-quinn",
     "h3",
@@ -251,7 +246,6 @@ net-ws-server = ["async-trait", "base64", "bytes", "http", "sha1"]
 net-wt-server = [
     "async-trait",
     "bytes",
-    "dashmap",
     "rustls-pki-types",
     "tokio",
     "tokio-util",

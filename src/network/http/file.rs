@@ -1892,10 +1892,7 @@ fn choose_encoding(accept: &HeaderValue, mime: &Mime, order: &[EncodingType]) ->
         }
         // If the header is present and the encoding wasn't mentioned and no wildcard,
         // it's NOT acceptable. Only when no header at all => everything is acceptable.
-        if has_header {
-            return false;
-        }
-        true
+        !has_header
     };
 
     for enc in order {
