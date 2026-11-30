@@ -8,7 +8,7 @@ use reqwest::{
     blocking::Client,
     header::{COOKIE, HeaderMap, HeaderValue, SET_COOKIE},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 struct RlEchoFactory {
     user_rl: Arc<UserLimiter>,
@@ -300,9 +300,18 @@ fn sync_429_has_correct_content_length() {
     let mut session = new_session(&mut stream, &peer, &mut req, &mut rsp)
         .unwrap()
         .unwrap();
-    RateLimitedService::<()>::stamp_429_h1(&mut session).unwrap();
+    RateLimitedService::<()>::stamp_429_h1(&mut session, Some(Duration::from_millis(1500)))
+        .unwrap();
     drop(session);
-    assert_429_framing(&stream.into_inner());
+    let wire = stream.into_inner();
+    assert_429_framing(&wire);
+    assert!(
+        String::from_utf8_lossy(&wire)
+            .to_ascii_lowercase()
+            .contains("\r\nretry-after: 2\r\n"),
+        "{}",
+        String::from_utf8_lossy(&wire)
+    );
 }
 
 #[cfg(all(feature = "net-h2-server", feature = "rt-tokio"))]
@@ -320,7 +329,7 @@ async fn async_429_has_correct_content_length() {
         false,
         false,
     );
-    RateLimitedService::<()>::stamp_429_async(&mut session)
+    RateLimitedService::<()>::stamp_429_async(&mut session, Some(Duration::from_secs(3)))
         .await
         .unwrap();
     drop(session);
@@ -328,6 +337,13 @@ async fn async_429_has_correct_content_length() {
     let mut wire = Vec::new();
     client.read_to_end(&mut wire).await.unwrap();
     assert_429_framing(&wire);
+    assert!(
+        String::from_utf8_lossy(&wire)
+            .to_ascii_lowercase()
+            .contains("\r\nretry-after: 3\r\n"),
+        "{}",
+        String::from_utf8_lossy(&wire)
+    );
 }
 
 #[cfg(feature = "net-h1-server")]
@@ -497,5 +513,214 @@ fn shared_limiter_prunes_off_the_request_path() {
         user.is_empty(),
         "background pruner left {} keys",
         user.len()
+    );
+}
+
+/// The value of `name` in a raw HTTP/1.1 response, if present.
+#[cfg(feature = "net-h1-server")]
+fn header_value(rsp: &str, name: &str) -> Option<String> {
+    let (head, _) = rsp.split_once("\r\n\r\n")?;
+    head.lines().find_map(|line| {
+        let (n, v) = line.split_once(':')?;
+        n.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_owned())
+    })
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn denied_request_says_when_to_retry() {
+    let (ip, user) = build_test_limiters();
+    let service = rate_limited(&user, &ip).without_rlid_cookie();
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert!(serve_raw(&service, request).starts_with("HTTP/1.1 200 "));
+    let rsp = serve_raw(&service, request);
+    assert!(rsp.starts_with("HTTP/1.1 429 "), "{rsp}");
+    // One cell per second: the wait rounds up to one second.
+    assert_eq!(
+        header_value(&rsp, "retry-after").as_deref(),
+        Some("1"),
+        "{rsp}"
+    );
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn unverified_tokens_share_the_ip_bucket_and_are_never_stored() {
+    let (ip, user) = build_test_limiters();
+    let service = rate_limited(&user, &ip);
+    let statuses: Vec<_> = (0..4)
+        .map(|i| {
+            let rsp = serve_raw(
+                &service,
+                format!(
+                    "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-{i}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            assert!(header_value(&rsp, "set-cookie").is_none(), "{rsp}");
+            rsp[9..12].to_owned()
+        })
+        .collect();
+
+    assert_eq!(statuses, ["200", "429", "429", "429"]);
+    assert_eq!(user.len(), 1, "a fresh token bought a fresh bucket");
+    assert!(user.check_key(&"ip:127.0.0.1".to_owned()).is_err());
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn verified_tokens_get_one_bucket_per_client_keyed_by_a_hash() {
+    use crate::network::http::ratelimit::Credential;
+    let (ip, user) = build_test_limiters();
+    let service =
+        rate_limited(&user, &ip).with_verifier(|credential: Credential<'_>| match credential {
+            Credential::Bearer("alice-1" | "alice-2") => Some("alice".to_owned()),
+            Credential::ApiKey("bob-key") => Some("bob".to_owned()),
+            _ => None,
+        });
+    let serve = |auth: &str| {
+        serve_once(
+            &service,
+            format!("GET / HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n\r\n").as_bytes(),
+        )
+    };
+
+    assert_eq!(serve("Authorization: Bearer alice-1"), "200");
+    // A second token of the same client draws from the same bucket.
+    assert_eq!(serve("Authorization: Bearer alice-2"), "429");
+    assert_eq!(serve("X-API-Key: bob-key"), "200");
+    // Unknown tokens fall back to the IP bucket, which is still full.
+    assert_eq!(serve("Authorization: Bearer mallory"), "200");
+    assert_eq!(serve("Authorization: Bearer mallory-2"), "429");
+
+    assert_eq!(user.len(), 3, "alice, bob and the IP");
+    // Each of those buckets is empty, so a raw key stored for any of them would
+    // now be refused.
+    for secret in ["alice-1", "alice-2", "bob-key", "alice", "bob"] {
+        for key in [
+            secret.to_owned(),
+            format!("jwt:{secret}"),
+            format!("key:{secret}"),
+        ] {
+            assert!(
+                user.check_key(&key).is_ok(),
+                "{key} was stored as a limiter key"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn without_rlid_cookie_never_sets_a_cookie_and_limits_by_ip() {
+    let (ip, user) = build_test_limiters();
+    let service = rate_limited(&user, &ip).without_rlid_cookie();
+    let signer = build_signer();
+    let id = signer.verify_or_new(None).unwrap().id;
+    let cookie = signer.issue_set_cookie(&id, true, None, Some("/")).unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+
+    for request in [
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(),
+        format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+    ] {
+        let rsp = serve_raw(&service, request.as_bytes());
+        assert!(header_value(&rsp, "set-cookie").is_none(), "{rsp}");
+    }
+    // Both requests went to the IP bucket, cookie or not.
+    assert_eq!(user.len(), 1);
+    assert!(user.check_key(&format!("ck:{id}")).is_ok());
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn route_cost_charges_more_cells_and_zero_is_free() {
+    use governor::Quota;
+    use nonzero_ext::nonzero;
+    let user = Arc::new(UserLimiter::keyed(
+        Quota::per_minute(nonzero!(1u32)).allow_burst(nonzero!(3u32)),
+    ));
+    let ip = Arc::new(IpLimiter::keyed(
+        Quota::per_second(nonzero!(1000u32)).allow_burst(nonzero!(1000u32)),
+    ));
+    let service = rate_limited(&user, &ip)
+        .without_rlid_cookie()
+        .with_cost(|method, path| match (method.as_str(), path) {
+            ("GET", "/health") => 0,
+            ("POST", "/submit") => 2,
+            ("POST", "/huge") => 10,
+            _ => 1,
+        });
+    let serve = |line: &str| {
+        serve_raw(
+            &service,
+            format!("{line} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        )
+    };
+
+    // More than the burst can ever hold: refused, with nothing to wait for.
+    let huge = serve("POST /huge");
+    assert!(huge.starts_with("HTTP/1.1 429 "), "{huge}");
+    assert!(header_value(&huge, "retry-after").is_none(), "{huge}");
+
+    assert!(serve("POST /submit?draft=1").starts_with("HTTP/1.1 200 "));
+    assert!(serve("GET /status").starts_with("HTTP/1.1 200 "));
+    let denied = serve("POST /submit");
+    assert!(denied.starts_with("HTTP/1.1 429 "), "{denied}");
+    // Two cells at one per minute: a little under two minutes.
+    let wait: u64 = header_value(&denied, "retry-after")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((60..=120).contains(&wait), "{denied}");
+    for _ in 0..5 {
+        assert!(serve("GET /health").starts_with("HTTP/1.1 200 "));
+    }
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn client_ip_behind_a_trusted_proxy_ignores_forged_hops() {
+    use crate::network::http::{h1_session::new_session, ratelimit::RLKey};
+    let policy = RLKey {
+        cookie_name: "rlid",
+        trusted_proxies: vec!["127.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()],
+    };
+    let client_ip = |peer: &str, xff: &str| {
+        let peer = peer.parse().unwrap();
+        let mut stream = std::io::Cursor::new(Vec::new());
+        let mut req =
+            bytes::BytesMut::from(format!("GET / HTTP/1.1\r\nHost: x\r\n{xff}\r\n").as_bytes());
+        let mut rsp = bytes::BytesMut::new();
+        let session = new_session(&mut stream, &peer, &mut req, &mut rsp)
+            .unwrap()
+            .unwrap();
+        policy.client_ip(&session).to_string()
+    };
+
+    // The client wrote the leftmost hop; the proxy appended the real address.
+    assert_eq!(
+        client_ip("127.0.0.1", "X-Forwarded-For: 6.6.6.6, 203.0.113.7\r\n"),
+        "203.0.113.7"
+    );
+    // Trusted proxies in the chain are skipped.
+    assert_eq!(
+        client_ip("127.0.0.1", "X-Forwarded-For: 203.0.113.7, 10.0.0.2\r\n"),
+        "203.0.113.7"
+    );
+    // A forged header line before the proxy's own is not trusted either.
+    assert_eq!(
+        client_ip(
+            "127.0.0.1",
+            "X-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 203.0.113.7\r\n"
+        ),
+        "203.0.113.7"
+    );
+    // From an untrusted peer the header is ignored.
+    assert_eq!(
+        client_ip("198.51.100.1", "X-Forwarded-For: 6.6.6.6\r\n"),
+        "198.51.100.1"
     );
 }

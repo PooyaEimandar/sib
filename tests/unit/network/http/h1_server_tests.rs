@@ -89,6 +89,49 @@ impl HService for Routes {
                 session.start_h1_streaming()?;
                 session.send_h1_data(b"abcd", true)
             }
+            "/unframed-stream-fail" => {
+                session.start_h1_streaming()?;
+                session.send_h1_data(b"ab", false)?;
+                Err(io::Error::other("handler failed mid-body"))
+            }
+            "/no-length" => session.body(Bytes::from_static(b"abc")).eom(),
+            "/no-content" => session
+                .status_code(http::StatusCode::NO_CONTENT)
+                .header_str("Content-Length", "5")?
+                .body(Bytes::from_static(b"hello"))
+                .eom(),
+            "/not-modified" => session
+                .status_code(http::StatusCode::NOT_MODIFIED)
+                .header_str("ETag", "\"v1\"")?
+                .eom(),
+            "/close" => session
+                .header_str("Connection", "close")?
+                .header_str("Content-Length", "2")?
+                .body(Bytes::from_static(b"ok"))
+                .eom(),
+            "/fail-after-response" => {
+                session
+                    .header_str("Content-Length", "4")?
+                    .body(Bytes::from_static(b"done"))
+                    .eom()?;
+                Err(io::Error::other("handler failed after its response"))
+            }
+            "/echo-target" => {
+                let rsp = format!("{}|{}", session.req_path(), session.req_query());
+                assert_eq!(session.req_path_bytes(), session.req_path().as_bytes());
+                session.body(Bytes::from(rsp)).eom()
+            }
+            "/mismatch" => session
+                .header_str("Content-Length", "5")?
+                .body(Bytes::from_static(b"abc"))
+                .eom(),
+            "/stream-head" => {
+                session.header_str("Content-Length", "4")?;
+                session.start_h1_streaming()?;
+                session.send_h1_data(b"abcd", true)
+            }
+            #[cfg(feature = "net-ws-server")]
+            "/ws" => session.ws_accept(),
             _ => session
                 .status_code(http::StatusCode::OK)
                 .header_str("Content-Length", "2")?
@@ -98,11 +141,25 @@ impl HService for Routes {
     }
 }
 
-fn exchange(stream: &mut FakeStream) -> io::Result<bool> {
+fn exchange(stream: &mut FakeStream) -> io::Result<Flow> {
+    exchange_with_limit(
+        stream,
+        crate::network::http::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
+    )
+}
+
+fn exchange_with_limit(stream: &mut FakeStream, max_body: usize) -> io::Result<Flow> {
     let peer = "127.0.0.1".parse().unwrap();
-    let mut req_buf = BytesMut::with_capacity(BUF_LEN);
-    let mut rsp_buf = BytesMut::with_capacity(BUF_LEN);
-    read_write(stream, &peer, &mut req_buf, &mut rsp_buf, &Routes)
+    let mut conn = Conn::new(ConnLimits {
+        max_request_body_bytes: max_body,
+        header_timeout: None,
+    });
+    read_write(stream, &peer, &mut conn, &Routes)
+}
+
+/// Whether the connection ends after this exchange, cleanly or not.
+fn closes(result: &io::Result<Flow>) -> bool {
+    !matches!(result, Ok(Flow::Continue(_)))
 }
 
 fn pipelined(first: &str) -> Vec<u8> {
@@ -146,7 +203,7 @@ fn queued_raw_response_is_written_before_the_next_response() {
 fn incomplete_or_unframed_streams_do_not_keep_the_connection() {
     for route in ["/short-stream", "/long-stream", "/unframed-stream"] {
         let mut stream = FakeStream::new(&pipelined(route));
-        assert!(exchange(&mut stream).is_err(), "{route}");
+        assert!(closes(&exchange(&mut stream)), "{route}");
         let out = stream.output();
         assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{route}: {out}");
         assert!(
@@ -161,4 +218,306 @@ fn stream_never_writes_more_than_its_content_length() {
     let mut stream = FakeStream::new(&pipelined("/long-stream"));
     assert!(exchange(&mut stream).is_err());
     assert!(!stream.output().contains("abcd"), "{}", stream.output());
+}
+
+#[test]
+fn body_at_the_limit_is_served() {
+    let mut stream =
+        FakeStream::new(b"POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd");
+    exchange_with_limit(&mut stream, 4).unwrap();
+    assert!(
+        stream.output().starts_with("HTTP/1.1 200 "),
+        "{}",
+        stream.output()
+    );
+}
+
+#[test]
+fn body_over_the_limit_gets_a_413_after_earlier_pipelined_responses() {
+    let mut stream = FakeStream::new(
+        b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n\
+POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcde",
+    );
+    assert_eq!(exchange_with_limit(&mut stream, 4).unwrap(), Flow::Close);
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+    assert!(out.contains("HTTP/1.1 413 "), "{out}");
+    assert!(out.ends_with("Connection: close\r\n\r\n"), "{out}");
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 2, "{out}");
+}
+
+#[test]
+fn content_length_must_be_plain_digits() {
+    for value in ["+4", "4\u{a0}", "-0", "0x4", ""] {
+        let request =
+            format!("POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: {value}\r\n\r\nabcd");
+        let mut stream = FakeStream::new(request.as_bytes());
+        assert!(exchange(&mut stream).is_err(), "{value:?} was accepted");
+        assert!(stream.output().is_empty(), "{value:?}: {}", stream.output());
+    }
+    let mut stream =
+        FakeStream::new(b"POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: \t4 \r\n\r\nabcd");
+    exchange(&mut stream).unwrap();
+    assert!(
+        stream.output().starts_with("HTTP/1.1 200 "),
+        "{}",
+        stream.output()
+    );
+}
+
+fn request(method: &str, target: &str, version: &str, extra: &str) -> String {
+    format!("{method} {target} {version}\r\nHost: x\r\n{extra}\r\n")
+}
+
+#[test]
+fn eom_adds_the_length_of_an_unframed_body() {
+    let mut stream = FakeStream::new(&pipelined("/no-length"));
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Continue(true));
+    let out = stream.output();
+    assert!(
+        out.contains("Content-Length: 3\r\n\r\nabcHTTP/1.1 200 "),
+        "{out}"
+    );
+    assert!(out.ends_with("\r\n\r\nok"), "{out}");
+}
+
+#[test]
+fn head_response_has_headers_but_no_body() {
+    for (route, length) in [("/", "2"), ("/no-length", "3")] {
+        let input = request("HEAD", route, "HTTP/1.1", "") + &request("GET", "/", "HTTP/1.1", "");
+        let mut stream = FakeStream::new(input.as_bytes());
+        exchange(&mut stream).unwrap();
+        let out = stream.output();
+        let head = format!("Content-Length: {length}\r\n\r\nHTTP/1.1 200 ");
+        assert!(out.contains(&head), "{route}: {out}");
+        assert!(out.ends_with("\r\n\r\nok"), "{route}: {out}");
+        assert_eq!(out.matches("HTTP/1.1 ").count(), 2, "{route}: {out}");
+    }
+}
+
+#[test]
+fn streamed_head_response_drops_the_body() {
+    let input =
+        request("HEAD", "/stream-head", "HTTP/1.1", "") + &request("GET", "/", "HTTP/1.1", "");
+    let mut stream = FakeStream::new(input.as_bytes());
+    exchange(&mut stream).unwrap();
+    let out = stream.output();
+    assert!(!out.contains("abcd"), "{out}");
+    assert!(
+        out.contains("Content-Length: 4\r\n\r\nHTTP/1.1 200 "),
+        "{out}"
+    );
+}
+
+#[test]
+fn no_content_and_not_modified_carry_no_body_or_length() {
+    for route in ["/no-content", "/not-modified"] {
+        let mut stream = FakeStream::new(&pipelined(route));
+        exchange(&mut stream).unwrap();
+        let out = stream.output();
+        let (first, next) = out.split_at(out.rfind("HTTP/1.1 200 ").unwrap());
+        assert!(!first.contains("Content-Length"), "{route}: {out}");
+        assert!(first.ends_with("\r\n\r\n"), "{route}: {out}");
+        assert!(!first.contains("hello"), "{route}: {out}");
+        assert!(next.ends_with("\r\n\r\nok"), "{route}: {out}");
+    }
+}
+
+#[test]
+fn body_length_must_match_a_staged_content_length() {
+    let mut stream = FakeStream::new(&pipelined("/mismatch"));
+    assert!(exchange(&mut stream).is_err());
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 500 "), "{out}");
+    assert!(!out.contains("abc"), "{out}");
+}
+
+#[test]
+fn connection_close_request_ends_the_connection() {
+    for (version, extra) in [
+        ("HTTP/1.1", "Connection: keep-alive, close\r\n"),
+        ("HTTP/1.0", ""),
+    ] {
+        let input = request("GET", "/", version, extra) + &request("GET", "/next", "HTTP/1.1", "");
+        let mut stream = FakeStream::new(input.as_bytes());
+        assert_eq!(exchange(&mut stream).unwrap(), Flow::Close, "{version}");
+        let out = stream.output();
+        assert!(out.contains("Connection: close\r\n"), "{version}: {out}");
+        assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{version}: {out}");
+    }
+}
+
+#[test]
+fn http10_keep_alive_is_kept_and_confirmed() {
+    let input = request("GET", "/", "HTTP/1.0", "Connection: Keep-Alive\r\n")
+        + &request("GET", "/next", "HTTP/1.0", "Connection: keep-alive\r\n");
+    let mut stream = FakeStream::new(input.as_bytes());
+    assert!(matches!(exchange(&mut stream).unwrap(), Flow::Continue(_)));
+    let out = stream.output();
+    assert_eq!(
+        out.matches("Connection: keep-alive\r\n").count(),
+        2,
+        "{out}"
+    );
+}
+
+#[test]
+fn response_connection_close_ends_the_connection() {
+    let mut stream = FakeStream::new(&pipelined("/close"));
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
+    let out = stream.output();
+    assert_eq!(out.matches("Connection: close").count(), 1, "{out}");
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
+}
+
+#[test]
+fn raw_response_with_connection_close_ends_the_connection() {
+    struct Raw;
+    impl HService for Raw {
+        fn call<S: Session>(&self, session: &mut S) -> io::Result<()> {
+            session
+                .write_all_eom(b"HTTP/1.1 200 OK\r\nconnection: Close\r\nContent-Length: 0\r\n\r\n")
+        }
+    }
+    let mut stream = FakeStream::new(&pipelined("/"));
+    let mut conn = Conn::new(ConnLimits {
+        max_request_body_bytes: 1024,
+        header_timeout: None,
+    });
+    let peer = "127.0.0.1".parse().unwrap();
+    assert_eq!(
+        read_write(&mut stream, &peer, &mut conn, &Raw).unwrap(),
+        Flow::Close
+    );
+    assert_eq!(stream.output().matches("HTTP/1.1 ").count(), 1);
+}
+
+#[test]
+fn unframed_stream_says_it_closes() {
+    let mut stream = FakeStream::new(&pipelined("/unframed-stream"));
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
+    let out = stream.output();
+    assert!(out.contains("Connection: close\r\n\r\nabcd"), "{out}");
+}
+
+#[test]
+fn failed_close_delimited_stream_is_aborted_not_closed_cleanly() {
+    // A clean close (TLS close_notify, then FIN) would mark the body complete.
+    let mut stream = FakeStream::new(&pipelined("/unframed-stream-fail"));
+    let error = exchange(&mut stream).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    let out = stream.output();
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
+}
+
+#[test]
+fn pipelined_request_after_a_handler_error_is_still_served() {
+    let mut stream = FakeStream::new(&pipelined("/fail-after-response"));
+    assert!(matches!(exchange(&mut stream).unwrap(), Flow::Continue(_)));
+    let out = stream.output();
+    assert!(out.contains("\r\n\r\ndoneHTTP/1.1 200 "), "{out}");
+    assert!(out.ends_with("\r\n\r\nok"), "{out}");
+}
+
+#[test]
+fn req_path_leaves_out_the_query() {
+    for target in [
+        "/echo-target?a=1&b=2",
+        "http://example.com/echo-target?a=1&b=2",
+    ] {
+        let input = request("GET", target, "HTTP/1.1", "");
+        let mut stream = FakeStream::new(input.as_bytes());
+        exchange(&mut stream).unwrap();
+        let out = stream.output();
+        assert!(
+            out.ends_with("\r\n\r\n/echo-target|a=1&b=2"),
+            "{target}: {out}"
+        );
+    }
+}
+
+#[test]
+fn request_head_must_complete_within_the_header_timeout() {
+    let peer = "127.0.0.1".parse().unwrap();
+    let mut conn = Conn::new(ConnLimits {
+        max_request_body_bytes: 1024,
+        header_timeout: Some(std::time::Duration::from_millis(20)),
+    });
+    let mut stream = FakeStream::new(b"GET / HTTP/1.1\r\nHost: x\r\n");
+    assert!(matches!(
+        read_write(&mut stream, &peer, &mut conn, &Routes),
+        Ok(Flow::Continue(_))
+    ));
+    // More bytes keep coming, but the head never ends.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    stream.input.extend_from_slice(b"X-Drip: 1\r\n");
+    let err = read_write(&mut stream, &peer, &mut conn, &Routes).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(stream.output().is_empty());
+}
+
+#[test]
+fn completed_request_restarts_the_header_timeout() {
+    let peer = "127.0.0.1".parse().unwrap();
+    let mut conn = Conn::new(ConnLimits {
+        max_request_body_bytes: 1024,
+        header_timeout: Some(std::time::Duration::from_millis(200)),
+    });
+    let mut stream = FakeStream::new(b"GET / HTTP/1.1\r\nHost: x\r\n");
+    read_write(&mut stream, &peer, &mut conn, &Routes).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    // The first head completes and a second one starts in the same read.
+    stream.input.extend_from_slice(b"\r\nGET / HTTP/1.1\r\n");
+    read_write(&mut stream, &peer, &mut conn, &Routes).unwrap();
+    // Past the first head's deadline, within the second's.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    stream.input.extend_from_slice(b"Host: x\r\n");
+    read_write(&mut stream, &peer, &mut conn, &Routes).unwrap();
+    stream.input.extend_from_slice(b"\r\n");
+    read_write(&mut stream, &peer, &mut conn, &Routes).unwrap();
+    assert_eq!(stream.output().matches("HTTP/1.1 200 ").count(), 2);
+}
+
+#[test]
+fn read_keeps_earlier_bytes_and_appends_new_ones() {
+    let mut buf = BytesMut::from(&b"head"[..]);
+    let mut stream = FakeStream::new(b"tail");
+    assert!(read(&mut stream, &mut buf).unwrap());
+    assert_eq!(&buf[..], b"headtail");
+    // Nothing more to read: the buffer is unchanged.
+    assert!(!read(&mut stream, &mut buf).unwrap());
+    assert_eq!(&buf[..], b"headtail");
+}
+
+#[cfg(feature = "net-ws-server")]
+#[test]
+fn ws_accept_rejects_a_plain_request_and_closes() {
+    let mut stream = FakeStream::new(&pipelined("/ws"));
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
+    assert!(out.contains("Connection: close\r\n"), "{out}");
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
+}
+
+#[cfg(feature = "net-ws-server")]
+#[test]
+fn ws_accept_echoes_only_the_first_subprotocol() {
+    let input = request(
+        "GET",
+        "/ws",
+        "HTTP/1.1",
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+Sec-WebSocket-Protocol: token-abc, chat\r\n",
+    );
+    let mut stream = FakeStream::new(input.as_bytes());
+    // The handler returns after the upgrade, which ends the connection.
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 101 "), "{out}");
+    assert!(
+        out.contains("\r\nSec-WebSocket-Protocol: token-abc\r\n\r\n"),
+        "{out}"
+    );
 }

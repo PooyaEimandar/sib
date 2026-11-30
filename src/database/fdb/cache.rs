@@ -3,7 +3,11 @@
 //!   /cache/{ns}/ttl/{bucket_be(8)}{key_len_be(4)}{key} -> ""
 //!   /cache/{ns}/gc/last_bucket            -> bucket_be(8)
 
-use crate::database::fdb::pool::FDBPool;
+use crate::database::fdb::{
+    db::FDB,
+    pool::{FDBPool, Loan},
+    trans::{FDBKeyValue, FDBRange, FDBTransaction},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[inline]
@@ -116,10 +120,7 @@ fn next_ttl_range(
     ))
 }
 
-fn oldest_bucket(
-    ns: &[u8],
-    rows: &[crate::database::fdb::trans::FDBKeyValue],
-) -> std::io::Result<Option<u64>> {
+fn oldest_bucket(ns: &[u8], rows: &[FDBKeyValue]) -> std::io::Result<Option<u64>> {
     let Some((key, _)) = rows.first() else {
         return Ok(None);
     };
@@ -133,6 +134,53 @@ fn oldest_bucket(
     Ok(Some(u64::from_be_bytes(bytes)))
 }
 
+/// Whether a data row is expired at `now`. A row too short to carry an expiry
+/// is malformed and counts as expired, so GC reclaims it.
+#[inline]
+fn is_expired(raw: &[u8], now: u64) -> bool {
+    raw.get(..8)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .is_none_or(|be| now >= u64::from_be_bytes(be))
+}
+
+/// The first bucket GC should look at, given the stored checkpoint. Without a
+/// valid checkpoint, start from the oldest stored bucket.
+fn gc_start_bucket(last: Option<Vec<u8>>, bucket_ms: u64) -> u64 {
+    last.and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+        .map_or(0, |be| u64::from_be_bytes(be).saturating_add(bucket_ms))
+}
+
+/// The data keys named by a batch of TTL rows of `bucket`; malformed rows name none.
+fn gc_targets(ns: &[u8], bucket: u64, rows: &[FDBKeyValue]) -> Vec<Vec<u8>> {
+    rows.iter()
+        .filter_map(|(k_ttl, _)| data_key_from_ttl_key(ns, bucket, k_ttl))
+        .collect()
+}
+
+/// Stage one GC batch: clear every TTL row, and each data row whose value (read
+/// with a snapshot read into `values`) is expired.
+fn stage_gc_batch(
+    trx: &FDBTransaction,
+    rows: &[FDBKeyValue],
+    targets: &[Vec<u8>],
+    values: &[Option<Vec<u8>>],
+    now: u64,
+) -> std::io::Result<()> {
+    for (kd, value) in targets.iter().zip(values) {
+        if value.as_deref().is_some_and(|raw| is_expired(raw, now)) {
+            // A snapshot read adds no conflict. Conflict on each row we delete,
+            // so a concurrent `set` of it aborts this commit (and the retry
+            // re-reads it) instead of being deleted.
+            trx.add_read_conflict_key(kd)?;
+            trx.clear(kd);
+        }
+    }
+    for (k_ttl, _) in rows {
+        trx.clear(k_ttl);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct BucketTtlCache {
     pool: FDBPool,
@@ -141,8 +189,11 @@ pub struct BucketTtlCache {
     pub bucket_ms: u64,
     /// Safety cushion to avoid edge deletes (default 2 buckets)
     pub lazy_expiration_ms: u64,
-    /// Max ttl-keys deleted per GC txn
+    /// Max TTL rows per GC transaction (default 500). Each batch reads its data
+    /// rows in parallel and commits on its own, well inside FDB's 5 s limit.
     pub gc_batch: usize,
+    /// How long an operation waits for a free pool handle (default 1s).
+    pub loan_timeout: Duration,
 }
 
 impl BucketTtlCache {
@@ -152,7 +203,8 @@ impl BucketTtlCache {
             ns: ns.as_ref().to_vec(),
             bucket_ms: 60_000,
             lazy_expiration_ms: 120_000,
-            gc_batch: 2_000,
+            gc_batch: 500,
+            loan_timeout: Duration::from_secs(1),
         }
     }
 
@@ -185,14 +237,48 @@ impl BucketTtlCache {
         k_gc_checkpoint_for(&self.ns)
     }
 
+    /// The range-read limit of one GC batch.
+    #[inline]
+    fn gc_limit(&self) -> i32 {
+        i32::try_from(self.gc_batch).unwrap_or(i32::MAX).max(1)
+    }
+
+    /// Wait up to `loan_timeout` for a pool handle.
+    #[cfg(feature = "rt-may")]
+    fn loan_blocking(&self) -> std::io::Result<Loan<'_, FDB>> {
+        self.pool.loan_blocking(self.loan_timeout)
+    }
+
+    /// Wait up to `loan_timeout` for a pool handle.
+    #[cfg(all(feature = "rt-glommio", target_os = "linux"))]
+    async fn loan_async(&self) -> std::io::Result<Loan<'_, FDB>> {
+        self.pool.loan_glommio(self.loan_timeout).await
+    }
+
+    /// Wait up to `loan_timeout` for a pool handle.
+    #[cfg(all(
+        feature = "rt-tokio",
+        not(all(feature = "rt-glommio", target_os = "linux"))
+    ))]
+    async fn loan_async(&self) -> std::io::Result<Loan<'_, FDB>> {
+        self.pool.loan(self.loan_timeout).await
+    }
+
+    /// No async timer to wait with: take a free handle or fail.
+    #[cfg(all(
+        feature = "rt-glommio",
+        not(feature = "rt-tokio"),
+        not(target_os = "linux")
+    ))]
+    async fn loan_async(&self) -> std::io::Result<Loan<'_, FDB>> {
+        self.pool
+            .try_loan()
+            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))
+    }
+
     #[cfg(any(feature = "rt-tokio", feature = "rt-glommio"))]
     pub async fn set(&self, key: &[u8], value: &[u8], ttl: Duration) -> std::io::Result<()> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
+        let loan = self.loan_async().await?;
         let exp_ms = now_ms().saturating_add(ttl.as_millis() as u64);
         let bucket = bucket_of(exp_ms, self.bucket_ms);
         let kd = k_data_for(&self.ns, key);
@@ -203,19 +289,19 @@ impl BucketTtlCache {
         payload.extend_from_slice(value);
 
         let trx = FDBTransaction::new(&loan)?;
-        trx.set(&kd, &payload);
-        trx.set(&kt, b"");
-        trx.commit_async().await
+        loop {
+            trx.set(&kd, &payload);
+            trx.set(&kt, b"");
+            match trx.commit_async().await {
+                Ok(()) => return Ok(()),
+                Err(e) => trx.retry_or_fail_async(e).await?,
+            }
+        }
     }
 
     #[cfg(feature = "rt-may")]
     pub fn set(&self, key: &[u8], value: &[u8], ttl: Duration) -> std::io::Result<()> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
+        let loan = self.loan_blocking()?;
         let exp_ms = now_ms().saturating_add(ttl.as_millis() as u64);
         let bucket = self.bucket_of(exp_ms);
 
@@ -227,24 +313,29 @@ impl BucketTtlCache {
         payload.extend_from_slice(value);
 
         let trx = FDBTransaction::new(&loan)?;
-        trx.set(&kd, &payload);
-        trx.set(&kt, b"");
-        trx.commit_blocking()
+        loop {
+            trx.set(&kd, &payload);
+            trx.set(&kt, b"");
+            match trx.commit_blocking() {
+                Ok(()) => return Ok(()),
+                Err(e) => trx.retry_or_fail_blocking(e)?,
+            }
+        }
     }
 
     #[cfg(feature = "rt-may")]
     pub fn get(&self, key: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
+        let loan = self.loan_blocking()?;
         let kd = self.k_data(key);
         let trx = FDBTransaction::new(&loan)?;
 
         // Non-snapshot read: for a live key the txn is dropped read-only
-        let val = trx.get_blocking_value_optional(&kd, false)?;
+        let val = loop {
+            match trx.get_blocking_value_optional(&kd, false) {
+                Ok(val) => break val,
+                Err(e) => trx.retry_or_fail_blocking(e)?,
+            }
+        };
         if let Some(raw) = val {
             if raw.len() < 8 {
                 return Ok(None);
@@ -264,16 +355,16 @@ impl BucketTtlCache {
 
     #[cfg(any(feature = "rt-tokio", feature = "rt-glommio"))]
     pub async fn get(&self, key: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
+        let loan = self.loan_async().await?;
         let kd = self.k_data(key);
         let trx = FDBTransaction::new(&loan)?;
 
-        let val = trx.get_async_value_optional(&kd, false).await?;
+        let val = loop {
+            match trx.get_async_value_optional(&kd, false).await {
+                Ok(val) => break val,
+                Err(e) => trx.retry_or_fail_async(e).await?,
+            }
+        };
         if let Some(raw) = val {
             if raw.len() < 8 {
                 return Ok(None);
@@ -294,188 +385,217 @@ impl BucketTtlCache {
 
     #[cfg(feature = "rt-may")]
     pub fn delete(&self, key: &[u8]) -> std::io::Result<()> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
+        let loan = self.loan_blocking()?;
         let kd = self.k_data(key);
         let trx = FDBTransaction::new(&loan)?;
-        trx.clear(&kd);
-        trx.commit_blocking()
+        loop {
+            trx.clear(&kd);
+            match trx.commit_blocking() {
+                Ok(()) => return Ok(()),
+                Err(e) => trx.retry_or_fail_blocking(e)?,
+            }
+        }
     }
 
     #[cfg(any(feature = "rt-tokio", feature = "rt-glommio"))]
     pub async fn delete(&self, key: &[u8]) -> std::io::Result<()> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
+        let loan = self.loan_async().await?;
         let kd = self.k_data(key);
         let trx = FDBTransaction::new(&loan)?;
-        trx.clear(&kd);
-        trx.commit_async().await
+        loop {
+            trx.clear(&kd);
+            match trx.commit_async().await {
+                Ok(()) => return Ok(()),
+                Err(e) => trx.retry_or_fail_async(e).await?,
+            }
+        }
     }
 
+    /// Collect the oldest expired bucket, if any. Returns whether one was collected.
+    ///
+    /// Each batch of `gc_batch` TTL rows is its own short transaction, retried
+    /// with `on_error`, so a failure keeps the progress of earlier batches and
+    /// the pool handle goes back between batches.
     #[cfg(feature = "rt-may")]
     pub fn gc_once(&self) -> std::io::Result<bool> {
-        use crate::database::fdb::trans::FDBTransaction;
-
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
         let now = now_ms();
         let limit = self.bucket_of(now.saturating_sub(self.lazy_expiration_ms));
-
         let k_gc = self.k_gc_checkpoint();
-        let trx = FDBTransaction::new(&loan)?;
-        let last = trx.get_blocking_value_optional(&k_gc, true)?;
-        // Without a valid checkpoint, start from the oldest stored bucket.
-        let from = last
-            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-            .map_or(0, |be| {
-                u64::from_be_bytes(be).saturating_add(self.bucket_ms)
-            });
-        // Jump to the next stored bucket instead of stepping through empty ones.
-        let (rows, _) = trx.get_owned_range_blocking(&next_ttl_range(&self.ns, from)?)?;
-        let Some(candidate) = oldest_bucket(&self.ns, &rows)? else {
+
+        let candidate = {
+            let loan = self.loan_blocking()?;
+            let trx = FDBTransaction::new(&loan)?;
+            loop {
+                match self.next_gc_bucket_blocking(&trx, &k_gc) {
+                    Ok(candidate) => break candidate,
+                    Err(e) => trx.retry_or_fail_blocking(e)?,
+                }
+            }
+        };
+        let Some(candidate) = candidate.filter(|&bucket| bucket < limit) else {
             return Ok(false);
         };
-        drop(trx);
-        if candidate >= limit {
-            return Ok(false);
-        }
-
         let Some((start, end)) = self.pfx_bucket(candidate) else {
             return Ok(false);
         };
+
         loop {
-            use crate::database::fdb::trans::FDBRange;
-
+            let loan = self.loan_blocking()?;
             let trx = FDBTransaction::new(&loan)?;
-            let range = FDBRange::exact_prefix(&start, &end, self.gc_batch as i32);
-            let (batch, _more) = trx.get_range_blocking(&range)?;
-            drop(trx);
-
-            if batch.is_empty() {
+            let more = loop {
+                let attempt = self
+                    .gc_batch_blocking(&trx, candidate, &start, &end, now)
+                    .and_then(|more| trx.commit_blocking().map(|()| more));
+                match attempt {
+                    Ok(more) => break more,
+                    Err(e) => trx.retry_or_fail_blocking(e)?,
+                }
+            };
+            if !more {
                 break;
             }
-
-            let trx = FDBTransaction::new(&loan)?;
-            for (k_ttl, _) in &batch {
-                if let Some(kd) = data_key_from_ttl_key(&self.ns, candidate, k_ttl) {
-                    // Only delete the data record if it is genuinely expired.
-                    match trx.get_blocking_value_optional(&kd, false)? {
-                        Some(raw) if raw.len() >= 8 => {
-                            let mut be = [0u8; 8];
-                            be.copy_from_slice(&raw[..8]);
-                            if now >= u64::from_be_bytes(be) {
-                                trx.clear(&kd);
-                            }
-                        }
-                        // Malformed record ,too short to carry an expiry, reclaim it.
-                        Some(_) => {
-                            trx.clear(&kd);
-                        }
-                        None => {}
-                    }
-                }
-                trx.clear(k_ttl);
-            }
-            trx.commit_blocking()?;
         }
 
+        // Tidy the bucket and move the checkpoint past it.
+        let loan = self.loan_blocking()?;
         let trx = FDBTransaction::new(&loan)?;
-        trx.clear_range(&start, &end);
-        trx.set(&k_gc, &candidate.to_be_bytes());
-        trx.commit_blocking()?;
-        Ok(true)
+        loop {
+            trx.clear_range(&start, &end);
+            trx.set(&k_gc, &candidate.to_be_bytes());
+            match trx.commit_blocking() {
+                Ok(()) => return Ok(true),
+                Err(e) => trx.retry_or_fail_blocking(e)?,
+            }
+        }
     }
 
+    /// The oldest stored bucket after the GC checkpoint.
+    #[cfg(feature = "rt-may")]
+    fn next_gc_bucket_blocking(
+        &self,
+        trx: &FDBTransaction,
+        k_gc: &[u8],
+    ) -> std::io::Result<Option<u64>> {
+        let last = trx.get_blocking_value_optional(k_gc, true)?;
+        let from = gc_start_bucket(last, self.bucket_ms);
+        // Jump to the next stored bucket instead of stepping through empty ones.
+        let (rows, _) = trx.get_owned_range_blocking(&next_ttl_range(&self.ns, from)?)?;
+        oldest_bucket(&self.ns, &rows)
+    }
+
+    /// Stage the next batch of `bucket`; returns whether rows remain after it.
+    #[cfg(feature = "rt-may")]
+    fn gc_batch_blocking(
+        &self,
+        trx: &FDBTransaction,
+        bucket: u64,
+        start: &[u8],
+        end: &[u8],
+        now: u64,
+    ) -> std::io::Result<bool> {
+        let range = FDBRange::exact_prefix(start, end, self.gc_limit());
+        let (rows, more) = trx.get_range_blocking(&range)?;
+        let targets = gc_targets(&self.ns, bucket, &rows);
+        let values = trx.get_many_blocking(&targets, true)?;
+        stage_gc_batch(trx, &rows, &targets, &values, now)?;
+        Ok(more)
+    }
+
+    /// Collect the oldest expired bucket, if any. Returns whether one was collected.
+    ///
+    /// Each batch of `gc_batch` TTL rows is its own short transaction, retried
+    /// with `on_error`, so a failure keeps the progress of earlier batches and
+    /// the pool handle goes back between batches.
     #[cfg(any(feature = "rt-tokio", feature = "rt-glommio"))]
     pub async fn gc_once(&self) -> std::io::Result<bool> {
-        use crate::database::fdb::trans::{FDBRange, FDBTransaction};
-
         let ns = &self.ns;
-        let loan = self
-            .pool
-            .try_loan()
-            .ok_or_else(|| std::io::Error::other("no FDB handle in pool"))?;
         let now = now_ms();
         let limit = bucket_of(now.saturating_sub(self.lazy_expiration_ms), self.bucket_ms);
-
-        // load checkpoint
         let k_gc = k_gc_checkpoint_for(ns);
-        let trx = FDBTransaction::new(&loan)?;
-        let last = trx.get_async_value_optional(&k_gc, true).await?;
-        // Without a valid checkpoint, start from the oldest stored bucket.
-        let from = last
-            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-            .map_or(0, |be| {
-                u64::from_be_bytes(be).saturating_add(self.bucket_ms)
-            });
-        // Jump to the next stored bucket instead of stepping through empty ones.
-        let (rows, _) = trx
-            .get_owned_range_async(&next_ttl_range(ns, from)?)
-            .await?;
-        let Some(candidate) = oldest_bucket(ns, &rows)? else {
+
+        let candidate = {
+            let loan = self.loan_async().await?;
+            let trx = FDBTransaction::new(&loan)?;
+            loop {
+                match self.next_gc_bucket_async(&trx, &k_gc).await {
+                    Ok(candidate) => break candidate,
+                    Err(e) => trx.retry_or_fail_async(e).await?,
+                }
+            }
+        };
+        let Some(candidate) = candidate.filter(|&bucket| bucket < limit) else {
             return Ok(false);
         };
-        drop(trx);
-        if candidate >= limit {
-            return Ok(false);
-        }
-
-        // stream-delete bucket in batches
         let Some((start, end)) = pfx_bucket_for(ns, candidate) else {
             return Ok(false);
         };
 
         loop {
+            let loan = self.loan_async().await?;
             let trx = FDBTransaction::new(&loan)?;
-            let range = FDBRange::exact_prefix(&start, &end, self.gc_batch as i32);
-            let (batch, _more) = trx.get_range_async(&range).await?;
-            // Drop before write txn
-            drop(trx);
-
-            if batch.is_empty() {
+            let more = loop {
+                let attempt = match self
+                    .gc_batch_async(&trx, candidate, &start, &end, now)
+                    .await
+                {
+                    Ok(more) => trx.commit_async().await.map(|()| more),
+                    Err(e) => Err(e),
+                };
+                match attempt {
+                    Ok(more) => break more,
+                    Err(e) => trx.retry_or_fail_async(e).await?,
+                }
+            };
+            if !more {
                 break;
             }
-
-            let trx = FDBTransaction::new(&loan)?;
-            for (k_ttl, _) in &batch {
-                if let Some(kd) = data_key_from_ttl_key(ns, candidate, k_ttl) {
-                    // Only delete the data record if it is genuinely expired.
-                    match trx.get_async_value_optional(&kd, false).await? {
-                        Some(raw) if raw.len() >= 8 => {
-                            let mut be = [0u8; 8];
-                            be.copy_from_slice(&raw[..8]);
-                            if now >= u64::from_be_bytes(be) {
-                                trx.clear(&kd);
-                            }
-                        }
-                        // Malformed record, too short to carry an expiry, reclaim it.
-                        Some(_) => {
-                            trx.clear(&kd);
-                        }
-                        None => {}
-                    }
-                }
-                trx.clear(k_ttl);
-            }
-            trx.commit_async().await?;
         }
 
-        // tidy + checkpoint
+        // Tidy the bucket and move the checkpoint past it.
+        let loan = self.loan_async().await?;
         let trx = FDBTransaction::new(&loan)?;
-        trx.clear_range(&start, &end);
-        trx.set(&k_gc, &candidate.to_be_bytes());
-        trx.commit_async().await?;
-        Ok(true)
+        loop {
+            trx.clear_range(&start, &end);
+            trx.set(&k_gc, &candidate.to_be_bytes());
+            match trx.commit_async().await {
+                Ok(()) => return Ok(true),
+                Err(e) => trx.retry_or_fail_async(e).await?,
+            }
+        }
+    }
+
+    /// The oldest stored bucket after the GC checkpoint.
+    #[cfg(any(feature = "rt-tokio", feature = "rt-glommio"))]
+    async fn next_gc_bucket_async(
+        &self,
+        trx: &FDBTransaction,
+        k_gc: &[u8],
+    ) -> std::io::Result<Option<u64>> {
+        let last = trx.get_async_value_optional(k_gc, true).await?;
+        let from = gc_start_bucket(last, self.bucket_ms);
+        // Jump to the next stored bucket instead of stepping through empty ones.
+        let (rows, _) = trx
+            .get_owned_range_async(&next_ttl_range(&self.ns, from)?)
+            .await?;
+        oldest_bucket(&self.ns, &rows)
+    }
+
+    /// Stage the next batch of `bucket`; returns whether rows remain after it.
+    #[cfg(any(feature = "rt-tokio", feature = "rt-glommio"))]
+    async fn gc_batch_async(
+        &self,
+        trx: &FDBTransaction,
+        bucket: u64,
+        start: &[u8],
+        end: &[u8],
+        now: u64,
+    ) -> std::io::Result<bool> {
+        let range = FDBRange::exact_prefix(start, end, self.gc_limit());
+        let (rows, more) = trx.get_range_async(&range).await?;
+        let targets = gc_targets(&self.ns, bucket, &rows);
+        let values = trx.get_many_async(&targets, true).await?;
+        stage_gc_batch(trx, &rows, &targets, &values, now)?;
+        Ok(more)
     }
 
     /// Run GC forever. A pass that cleaned a bucket is followed immediately by the

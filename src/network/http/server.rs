@@ -1,17 +1,10 @@
+#[cfg(any(
+    feature = "net-h1-server",
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux"),
+    feature = "net-wt-server"
+))]
 use tracing::error;
-
-#[cfg(feature = "net-h1-server")]
-macro_rules! mc {
-    ($exp: expr) => {
-        match $exp {
-            Ok(v) => v,
-            Err(e) => {
-                error!("Accept error: {e}");
-                continue;
-            }
-        }
-    };
-}
 
 #[cfg(any(
     feature = "net-h2-server",
@@ -35,7 +28,14 @@ macro_rules! resolve_addr {
 #[derive(Debug, Clone)]
 pub struct H1Config {
     pub client_ca_pem: Option<Vec<u8>>,
+    /// Bounds each read and write, a whole request head once its first byte
+    /// arrived, and a whole TLS handshake. Zero disables these timeouts.
     pub io_timeout: std::time::Duration,
+    /// Largest request body accepted; a larger `Content-Length` gets a 413.
+    pub max_request_body_bytes: usize,
+    /// Most connections served at once by one `start_h1`/`start_h1_tls`
+    /// listener; a connection over the limit is closed at once.
+    pub max_sessions: usize,
     pub sni: bool,
     pub stack_size: usize,
 }
@@ -46,10 +46,141 @@ impl Default for H1Config {
         Self {
             client_ca_pem: None,
             io_timeout: std::time::Duration::from_secs(60),
+            max_request_body_bytes: super::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_sessions: 10_000,
             sni: false,
             stack_size: 1024 * 1024,
         }
     }
+}
+
+/// A slot counted against `H1Config::max_sessions`, freed when dropped.
+#[cfg(feature = "net-h1-server")]
+struct SessionSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(feature = "net-h1-server")]
+impl SessionSlot {
+    fn acquire(live: &std::sync::Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // Take the slot first so racing acceptors cannot both pass the check.
+        let slot = Self(live.clone());
+        (live.fetch_add(1, Ordering::AcqRel) < max).then_some(slot)
+    }
+}
+
+#[cfg(feature = "net-h1-server")]
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Exponential pause after failed accepts. Without one, running out of file
+/// descriptors turns the accept loop into a busy loop that logs nonstop.
+#[cfg(feature = "net-h1-server")]
+#[derive(Default)]
+struct AcceptBackoff {
+    delay: std::time::Duration,
+}
+
+#[cfg(feature = "net-h1-server")]
+impl AcceptBackoff {
+    const MIN: std::time::Duration = std::time::Duration::from_millis(5);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn succeeded(&mut self) {
+        self.delay = std::time::Duration::ZERO;
+    }
+
+    /// The pause after another failure: 5 ms, doubling up to 1 s.
+    fn next_delay(&mut self) -> std::time::Duration {
+        self.delay = (self.delay * 2).clamp(Self::MIN, Self::MAX);
+        self.delay
+    }
+
+    fn failed(&mut self, error: &std::io::Error) {
+        let delay = self.next_delay();
+        error!("Accept error: {error}; retrying in {delay:?}");
+        may::coroutine::sleep(delay);
+    }
+}
+
+/// The may worker that should first run a connection's coroutine. Since may
+/// 0.3.52, `Builder::id` must name a worker (`id < workers`) or spawning
+/// fails, so a socket handle cannot be passed as is.
+#[cfg(feature = "net-h1-server")]
+fn may_worker_for(handle: usize) -> usize {
+    handle % may::config().get_workers().max(1)
+}
+
+/// The BoringSSL acceptor for `start_h1_tls`. The certificate PEM may hold a
+/// whole chain (leaf first, as in a `fullchain.pem`); every certificate after
+/// the leaf, then those in the optional chain PEM, is sent as the chain.
+#[cfg(feature = "net-h1-server")]
+fn make_h1_tls_acceptor(
+    chain_cert_key: &(Option<&[u8]>, &[u8], &[u8]),
+    cfg: &H1Config,
+) -> std::io::Result<boring::ssl::SslAcceptor> {
+    use boring::x509::X509;
+
+    let invalid = |what: &str, e: boring::error::ErrorStack| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{what}: {e}"))
+    };
+    let mut certs = X509::stack_from_pem(chain_cert_key.1)
+        .map_err(|e| invalid("Cert error", e))?
+        .into_iter();
+    let cert = certs.next().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Cert error: no certificate in PEM",
+        )
+    })?;
+    let pkey = boring::pkey::PKey::private_key_from_pem(chain_cert_key.2)
+        .map_err(|e| invalid("Key error", e))?;
+
+    let mut tls_builder =
+        boring::ssl::SslAcceptor::mozilla_intermediate(boring::ssl::SslMethod::tls())
+            .map_err(|e| std::io::Error::other(format!("Builder error: {e}")))?;
+
+    tls_builder.set_private_key(&pkey)?;
+    tls_builder.set_certificate(&cert)?;
+    for extra in certs {
+        tls_builder.add_extra_chain_cert(extra)?;
+    }
+    if let Some(chain) = chain_cert_key.0 {
+        for extra in X509::stack_from_pem(chain).map_err(|e| invalid("Chain error", e))? {
+            tls_builder.add_extra_chain_cert(extra)?;
+        }
+    }
+    tls_builder.check_private_key()?;
+    tls_builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))?;
+    tls_builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_3))?;
+    tls_builder.set_options(boring::ssl::SslOptions::NO_TICKET);
+    tls_builder.set_session_id_context(b"sib\0")?;
+    // The server selects from the client's offer; set_alpn_protos only offers.
+    tls_builder.set_alpn_select_callback(|_, client_protocols| {
+        boring::ssl::select_next_proto(b"\x08http/1.1", client_protocols)
+            .ok_or(boring::ssl::AlpnError::NOACK)
+    });
+
+    if let Some(client_ca_pem) = cfg.client_ca_pem.as_deref() {
+        add_mtls_client_auth_to_boringssl(&mut tls_builder, client_ca_pem)?;
+    }
+
+    if cfg.sni {
+        tls_builder.set_servername_callback(|ssl_ref, _| {
+            if ssl_ref
+                .servername(boring::ssl::NameType::HOST_NAME)
+                .is_none()
+            {
+                error!("SNI not provided, rejecting connection");
+                return Err(boring::ssl::SniError::ALERT_FATAL);
+            }
+            Ok(())
+        });
+    }
+
+    Ok(tls_builder.build())
 }
 
 #[cfg(feature = "net-h2-server")]
@@ -58,14 +189,28 @@ pub struct H2Config {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub backlog: usize,
     pub client_ca_pem: Option<Vec<u8>>,
+    /// Advertise extended CONNECT (RFC 8441, SETTINGS_ENABLE_CONNECT_PROTOCOL).
+    /// Handlers then receive CONNECT requests with a `:protocol`. The built-in
+    /// WebSocket API (`ws_*`) serves WebSockets only over HTTP/1.1, and browsers
+    /// that see this setting may open their WebSockets over HTTP/2 instead, so
+    /// leave it off unless your handlers serve extended CONNECT themselves.
     pub enable_connect_protocol: bool,
     pub initial_connection_window_size: u32,
     pub initial_window_size: u32,
+    /// Bounds the TLS and HTTP/2 handshakes and each HTTP/1.1 request head, and
+    /// closes a connection that cannot make progress for this long: a write
+    /// that stalls, or a read while the connection is idle. An HTTP/2
+    /// connection with a live stream, and an upgraded WebSocket between
+    /// messages, are not idle; a WebSocket frame that stalls part way still is.
     pub io_timeout: std::time::Duration,
     pub keep_alive: bool, // for h1 over h2 compatibility
     pub max_concurrent_streams: u32,
     pub max_frame_size: u32,
     pub max_header_list_size: u32,
+    /// Largest request body accepted, over HTTP/2 and the HTTP/1.1 fallback.
+    /// A larger `Content-Length` gets a 413 before the handler runs; a body
+    /// without one fails in `req_body_async` once it passes the limit.
+    pub max_request_body_bytes: usize,
     pub max_sessions: u64,
     pub num_of_shards: usize,
 }
@@ -85,6 +230,7 @@ impl Default for H2Config {
             max_concurrent_streams: 4096,
             max_frame_size: 32 * 1024,
             max_header_list_size: 32 * 1024,
+            max_request_body_bytes: super::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_sessions: 1024,
             num_of_shards: 2,
         }
@@ -96,12 +242,22 @@ impl Default for H2Config {
 pub struct H3Config {
     pub backlog: usize,
     pub client_ca_pem: Option<Vec<u8>>,
+    /// Advertise extended CONNECT (RFC 9220). Handlers then receive CONNECT
+    /// requests with a `:protocol`; the built-in WebSocket API (`ws_*`) is not
+    /// served over HTTP/3, so leave this off unless your handlers serve them.
     pub enable_connect_protocol: bool,
+    /// Bounds the HTTP/3 handshake and each request head, and closes a
+    /// connection that has had no live request for this long (QUIC keep-alive
+    /// alone would keep it open forever). Zero disables these limits.
     pub io_timeout: std::time::Duration,
+    /// QUIC keep-alive. It keeps the transport from hitting `max_idle_timeout`;
+    /// `io_timeout` still closes a connection without requests.
     pub keep_alive_interval: std::time::Duration,
     pub max_concurrent_bidi_streams: u32,
     pub max_concurrent_uni_streams: u32,
     pub max_idle_timeout: std::time::Duration,
+    /// Largest request body `req_body_async` returns.
+    pub max_request_body_bytes: usize,
     pub max_sessions: u64,
     pub num_of_shards: usize,
     pub receive_window: u32,
@@ -120,6 +276,7 @@ impl Default for H3Config {
             max_concurrent_bidi_streams: 1024,
             max_concurrent_uni_streams: 256,
             max_idle_timeout: std::time::Duration::from_secs(20),
+            max_request_body_bytes: super::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_sessions: 1024,
             num_of_shards: 2,
             receive_window: 8 * 1024 * 1024,
@@ -342,6 +499,15 @@ fn add_mtls_client_auth_to_boringssl(
     tls_builder.set_client_ca_list(ca_name_list);
 
     Ok(())
+}
+
+#[cfg(all(feature = "net-h3-server", target_os = "linux"))]
+fn h3_limits(h3_cfg: &H3Config) -> crate::network::http::h3_server::H3Limits {
+    crate::network::http::h3_server::H3Limits {
+        io_timeout: h3_cfg.io_timeout,
+        max_request_body_bytes: h3_cfg.max_request_body_bytes,
+        enable_connect_protocol: h3_cfg.enable_connect_protocol,
+    }
 }
 
 #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
@@ -815,7 +981,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
     /// Serve WebTransport on the caller's Tokio runtime using an already-bound UDP socket.
     ///
     /// Like `serve_h2_tls`, this owns a LocalSet, not a runtime or worker thread.
-    /// `num_of_shards` is only used by `start_wt_tls`; this serves the supplied socket.
+    /// `num_of_shards` is not used; this serves the supplied socket.
     /// Cancellation closes the endpoint, drops service tasks, and waits for QUIC cleanup.
     #[cfg(feature = "net-wt-server")]
     #[allow(async_fn_in_trait)] // Service futures intentionally support non-Send state.
@@ -862,15 +1028,31 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                 .name("Sib_H1_Factory".to_owned())
                 .stack_size(stacksize),
             move || {
-                use crate::network::http::h1_server::serve;
+                use crate::network::http::h1_server::{ConnLimits, serve};
 
                 #[cfg(unix)]
                 use std::os::fd::AsRawFd;
                 #[cfg(windows)]
                 use std::os::windows::io::AsRawSocket;
 
+                let limits = ConnLimits::from_config(&cfg);
+                let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut backoff = AcceptBackoff::default();
                 for stream in listener.incoming() {
-                    let mut stream = mc!(stream);
+                    let mut stream = match stream {
+                        Ok(stream) => {
+                            backoff.succeeded();
+                            stream
+                        }
+                        Err(e) => {
+                            backoff.failed(&e);
+                            continue;
+                        }
+                    };
+                    // Over the limit: close at once rather than queue the client.
+                    let Some(slot) = SessionSlot::acquire(&live, cfg.max_sessions) else {
+                        continue;
+                    };
 
                     // get the client IP address
                     let peer_addr = stream.peer_addr().unwrap_or(std::net::SocketAddr::new(
@@ -883,18 +1065,25 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                     #[cfg(windows)]
                     let id = stream.as_raw_socket() as usize;
 
-                    mc!(stream.set_nodelay(true));
+                    if let Err(e) = stream.set_nodelay(true) {
+                        error!("set_nodelay failed for {peer_addr}: {e}");
+                        continue;
+                    }
                     // Bound idle and stalled connections, as start_h1_tls does.
                     let _ = stream.set_read_timeout(Some(cfg.io_timeout));
                     let _ = stream.set_write_timeout(Some(cfg.io_timeout));
                     let service = self.service(id);
-                    let builder = may::coroutine::Builder::new().id(id);
-                    let _ = may::go!(builder, move || if let Err(e) =
-                        serve(&mut stream, &peer_addr.ip(), service)
-                    {
-                        error!("service err = {e:?}");
-                        stream.shutdown(std::net::Shutdown::Both).ok();
+                    let builder = may::coroutine::Builder::new().id(may_worker_for(id));
+                    let spawned = may::go!(builder, move || {
+                        let _slot = slot;
+                        if let Err(e) = serve(&mut stream, &peer_addr.ip(), service, limits) {
+                            error!("service err = {e:?}");
+                            stream.shutdown(std::net::Shutdown::Both).ok();
+                        }
                     });
+                    if let Err(e) = spawned {
+                        error!("could not start a coroutine for {peer_addr}: {e}");
+                    }
                 }
             }
         )
@@ -909,52 +1098,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
     ) -> std::io::Result<may::coroutine::JoinHandle<()>> {
         use std::net::Shutdown;
 
-        let cert = boring::x509::X509::from_pem(chain_cert_key.1).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Cert error: {e}"))
-        })?;
-        let pkey = boring::pkey::PKey::private_key_from_pem(chain_cert_key.2).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Key error: {e}"))
-        })?;
-
-        let mut tls_builder =
-            boring::ssl::SslAcceptor::mozilla_intermediate(boring::ssl::SslMethod::tls())
-                .map_err(|e| std::io::Error::other(format!("Builder error: {e}")))?;
-
-        tls_builder.set_private_key(&pkey)?;
-        tls_builder.set_certificate(&cert)?;
-        if let Some(chain) = chain_cert_key.0 {
-            // add chain
-            for extra in boring::x509::X509::stack_from_pem(chain).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Chain error: {e}"),
-                )
-            })? {
-                tls_builder.add_extra_chain_cert(extra)?;
-            }
-        }
-        tls_builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))?;
-        tls_builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_3))?;
-        tls_builder.set_options(boring::ssl::SslOptions::NO_TICKET);
-        tls_builder.set_session_id_context(b"sib\0")?;
-        tls_builder.set_alpn_protos(b"\x08http/1.1")?;
-
-        if let Some(client_ca_pem) = cfg.client_ca_pem.as_deref() {
-            add_mtls_client_auth_to_boringssl(&mut tls_builder, client_ca_pem)?;
-        }
-
-        if cfg.sni {
-            tls_builder.set_servername_callback(|ssl_ref, _| {
-                if ssl_ref
-                    .servername(boring::ssl::NameType::HOST_NAME)
-                    .is_none()
-                {
-                    error!("SNI not provided, rejecting connection");
-                    return Err(boring::ssl::SniError::ALERT_FATAL);
-                }
-                Ok(())
-            });
-        }
+        let tls_acceptor = std::sync::Arc::new(make_h1_tls_acceptor(&chain_cert_key, &cfg)?);
 
         let stacksize = if cfg.stack_size > 0 {
             cfg.stack_size
@@ -964,7 +1108,6 @@ pub trait HFactory: Send + Sync + Sized + 'static {
             );
             512 * 1024
         };
-        let tls_acceptor = std::sync::Arc::new(tls_builder.build());
         let listener = may::net::TcpListener::bind(addr)?;
 
         may::go!(
@@ -972,15 +1115,32 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                 .name("Sib_H1_TLS_Factory".to_owned())
                 .stack_size(stacksize),
             move || {
-                use crate::network::http::h1_server::serve_tls;
+                use crate::network::http::h1_server::{ConnLimits, DeadlineStream, serve_tls};
 
                 #[cfg(unix)]
                 use std::os::fd::AsRawFd;
                 #[cfg(windows)]
                 use std::os::windows::io::AsRawSocket;
 
+                let limits = ConnLimits::from_config(&cfg);
+                let io_timeout = (!cfg.io_timeout.is_zero()).then_some(cfg.io_timeout);
+                let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut backoff = AcceptBackoff::default();
                 for stream_incoming in listener.incoming() {
-                    let stream = mc!(stream_incoming);
+                    let stream = match stream_incoming {
+                        Ok(stream) => {
+                            backoff.succeeded();
+                            stream
+                        }
+                        Err(e) => {
+                            backoff.failed(&e);
+                            continue;
+                        }
+                    };
+                    // Over the limit: close at once rather than queue the client.
+                    let Some(slot) = SessionSlot::acquire(&live, cfg.max_sessions) else {
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_write_timeout(Some(cfg.io_timeout));
                     let _ = stream.set_read_timeout(Some(cfg.io_timeout));
@@ -997,17 +1157,24 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                     #[cfg(windows)]
                     let id = stream.as_raw_socket() as usize;
 
-                    let builder = may::coroutine::Builder::new().id(id);
+                    let builder = may::coroutine::Builder::new().id(may_worker_for(id));
                     let service = self.service(id);
                     let stream_cloned = stream.try_clone();
                     let tls_acceptor_cloned = tls_acceptor.clone();
 
-                    let _ = may::go!(builder, move || {
+                    let spawned = may::go!(builder, move || {
+                        let _slot = slot;
+                        // The whole handshake, not each read of it, must finish
+                        // within io_timeout, or a slow client holds the slot.
+                        let deadline = io_timeout.map(|t| std::time::Instant::now() + t);
+                        let stream = DeadlineStream::new(stream, deadline, io_timeout);
                         match tls_acceptor_cloned.accept(stream) {
                             Ok(mut tls_stream) => {
-                                if let Err(e) = serve_tls(&mut tls_stream, &peer_addr.ip(), service)
+                                tls_stream.get_mut().clear_deadline();
+                                if let Err(e) =
+                                    serve_tls(&mut tls_stream, &peer_addr.ip(), service, limits)
                                 {
-                                    tls_stream.get_mut().shutdown(Shutdown::Both).ok();
+                                    tls_stream.get_mut().tcp().shutdown(Shutdown::Both).ok();
                                     error!("serve_tls failed with error: {e} from {peer_addr}");
                                 }
                             }
@@ -1026,6 +1193,9 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                             }
                         }
                     });
+                    if let Err(e) = spawned {
+                        error!("could not start a coroutine for {peer_addr}: {e}");
+                    }
                 }
             }
         )
@@ -1355,6 +1525,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                 tracing::info!("Shard {shard_id} listening for H3/TLS on {socket_addr}");
 
                 let sem = std::rc::Rc::new(glommio::sync::Semaphore::new(h3_cfg.max_sessions));
+                let limits = h3_limits(&h3_cfg);
                 while let Some(incoming) = endpoint.accept().await {
                     // Rate-limit check
                     let peer_ip = incoming.remote_address().ip();
@@ -1381,7 +1552,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                                 use crate::network::http::h3_server::serve;
                                 let service = factory_cloned.async_service(shard_id);
 
-                                if let Err(e) = serve(connection, service, peer_ip).await {
+                                if let Err(e) = serve(connection, service, peer_ip, limits).await {
                                     error!("h3 serve error (shard {shard_id}): {e}");
                                 }
                             }
@@ -1477,6 +1648,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                             info!("Tokio H3/TLS shard {shard_id} listening on {}", socket_addr);
 
                             let sem = Arc::new(Semaphore::new(h3_cfg.max_sessions as usize));
+                            let limits = h3_limits(&h3_cfg);
                             let local = tokio::task::LocalSet::new();
 
                             local
@@ -1511,7 +1683,8 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                                                     let service =
                                                         factory_cloned.async_service(shard_id);
                                                     if let Err(e) =
-                                                        serve(connection, service, peer_ip).await
+                                                        serve(connection, service, peer_ip, limits)
+                                                            .await
                                                     {
                                                         error!(
                                                             "h3 serve error (shard {shard_id}): {e}"
@@ -1547,12 +1720,21 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         Ok(())
     }
 
+    /// Serve WebTransport on a thread of its own, with its own Tokio runtime,
+    /// until `shutdown` is cancelled or the endpoint fails; either way this
+    /// returns the result.
+    ///
+    /// The UDP socket is bound before this starts serving, so an address in use
+    /// is returned at once. It serves one shard: WebTransport endpoints cannot
+    /// share a UDP port, so a larger `num_of_shards` is served as 1, with a
+    /// warning. To serve more, bind one socket each and call `serve_wt_tls`.
     #[cfg(feature = "net-wt-server")]
     fn start_wt_tls<L: std::net::ToSocketAddrs>(
         self,
         addr: L,
         chain_cert_key: (&[u8], &[u8]),
         wt_cfg: crate::network::http::wt::WTConfig,
+        shutdown: tokio_util::sync::CancellationToken,
     ) -> std::io::Result<()> {
         use std::sync::Arc;
 
@@ -1570,56 +1752,41 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         };
 
         wt_cfg.transport_config()?;
-        let num_shards = wt_cfg.num_of_shards.max(1);
-        let factory = Arc::new(self);
-        let wt_cfg_arc = Arc::new(wt_cfg);
-
-        let mut handles = Vec::with_capacity(num_shards);
-        for shard_id in 0..num_shards {
-            let factory = factory.clone();
-            let wt_cfg = wt_cfg_arc.clone();
-            let identity = identity.clone_identity();
-
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("wt-shard-{shard_id}"))
-                    .spawn(move || -> std::io::Result<()> {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()?;
-
-                        rt.block_on(async move {
-                            let cfg = wtransport::ServerConfig::builder()
-                                .with_bind_address(bind)
-                                .with_custom_transport(identity, wt_cfg.transport_config()?)
-                                .keep_alive_interval(Some(wt_cfg.keep_alive_interval))
-                                // .with_udp_socket(your_reuseport_socket)? // if the API supports it
-                                .build();
-                            let endpoint = wtransport::Endpoint::server(cfg).map_err(|e| {
-                                std::io::Error::other(format!(
-                                    "WT shard {shard_id} failed to create endpoint: {e}"
-                                ))
-                            })?;
-
-                            serve_wt_endpoint(
-                                factory,
-                                endpoint,
-                                wt_cfg,
-                                shard_id,
-                                tokio_util::sync::CancellationToken::new(),
-                            )
-                            .await
-                        })
-                    })?,
+        if wt_cfg.num_of_shards > 1 {
+            tracing::warn!(
+                "WT: start_wt_tls serves one shard; ignoring num_of_shards = {}",
+                wt_cfg.num_of_shards
             );
         }
+        // Bind here, so an address in use or not permitted is returned to the caller.
+        let socket = std::net::UdpSocket::bind(bind)?;
+        let factory = Arc::new(self);
+        let wt_cfg = Arc::new(wt_cfg);
 
-        for h in handles {
-            h.join()
-                .map_err(|_| std::io::Error::other("WT shard panicked"))??;
-        }
+        let handle = std::thread::Builder::new()
+            .name("wt-shard-0".to_string())
+            .spawn(move || -> std::io::Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
 
-        Ok(())
+                rt.block_on(async move {
+                    let cfg = wtransport::ServerConfig::builder()
+                        .with_bind_socket(socket)
+                        .with_custom_transport(identity, wt_cfg.transport_config()?)
+                        .keep_alive_interval(Some(wt_cfg.keep_alive_interval))
+                        .build();
+                    let endpoint = wtransport::Endpoint::server(cfg).map_err(|e| {
+                        std::io::Error::other(format!("WT failed to create endpoint: {e}"))
+                    })?;
+
+                    serve_wt_endpoint(factory, endpoint, wt_cfg, 0, shutdown).await
+                })
+            })?;
+
+        handle
+            .join()
+            .map_err(|_| std::io::Error::other("WT shard panicked"))?
     }
 }
 

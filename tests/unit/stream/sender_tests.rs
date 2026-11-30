@@ -102,3 +102,66 @@ fn restarted_sender_observes_replacement_pipeline_eos() {
         .expect("replacement EOS must end the sender")
         .unwrap();
 }
+
+#[test]
+fn host_validation_rejects_url_rewriting_and_brackets_ipv6() {
+    use crate::stream::validated_host;
+    assert_eq!(validated_host("127.0.0.1").as_deref(), Some("127.0.0.1"));
+    assert_eq!(
+        validated_host("example.com").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(validated_host("::1").as_deref(), Some("[::1]"));
+    assert_eq!(validated_host("[::1]").as_deref(), Some("[::1]"));
+    for bad in [
+        "evil.example:7001?mode=caller#",
+        "a?b",
+        "a&b",
+        "a#b",
+        "u@h",
+        "a/b",
+        "a b",
+        "",
+        "-a.com",
+        "a..com",
+    ] {
+        assert!(validated_host(bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn sink_uses_validated_host() {
+    let mut cfg = Config {
+        host: "::1".to_string(),
+        port: 5004,
+        width: 640,
+        height: 480,
+        bitrate: 1000,
+        fps: 30,
+        ping: 10,
+        codec: Codec::H264,
+        protocol: Protocol::SRT,
+    };
+    assert!(
+        Sender::build_sink(&cfg)
+            .unwrap()
+            .contains("srt://[::1]:5004?")
+    );
+    cfg.protocol = Protocol::UDP;
+    assert!(Sender::build_sink(&cfg).unwrap().contains("host=::1 port"));
+    cfg.host = "x:1?mode=caller#".to_string();
+    assert!(Sender::build_sink(&cfg).is_err());
+}
+
+#[test]
+fn set_bitrate_is_clamped_to_the_encoder_range() {
+    gst::init().unwrap();
+    let Ok(enc) = gst::ElementFactory::make("x264enc").build() else {
+        return;
+    };
+    let v = clamp_to_pspec(&enc, "bitrate", 0);
+    assert!(v >= 1);
+    enc.set_property("bitrate", v);
+    let v = clamp_to_pspec(&enc, "bitrate", u32::MAX);
+    enc.set_property("bitrate", v);
+}

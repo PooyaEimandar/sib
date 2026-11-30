@@ -6,6 +6,19 @@ use std::net::IpAddr;
 #[cfg(feature = "net-ws-server")]
 use crate::network::http::ws;
 
+/// How a streamed response body is delimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamBody {
+    /// Content-Length; `h1_streaming_remaining` bytes are still owed.
+    Length,
+    /// HTTP/1.1 chunked encoding.
+    Chunked,
+    /// HTTP/1.0 has no chunked encoding: closing the connection ends the body.
+    UntilClose,
+    /// HEAD, 1xx, 204 and 304 responses have no body; data is dropped.
+    Empty,
+}
+
 /// Async HTTP/1.x session
 pub struct H1SessionAsync<'a, S> {
     peer: IpAddr,
@@ -34,12 +47,17 @@ pub struct H1SessionAsync<'a, S> {
     h1_streaming_headers_sent: bool,
     h1_streaming: bool,
     h1_streaming_remaining: Option<u64>,
+    h1_stream_body: StreamBody,
 
     // underlying transport
     stream: &'a mut S,
 
     #[cfg(feature = "net-ws-server")]
     ws_scratch: bytes::BytesMut,
+
+    // time allowed for the rest of a WebSocket frame once part of it arrived
+    #[cfg(feature = "net-ws-server")]
+    ws_frame_timeout: Option<std::time::Duration>,
 
     #[cfg(feature = "net-ws-server")]
     is_ws: bool,
@@ -77,13 +95,25 @@ impl<'a, S> H1SessionAsync<'a, S> {
             h1_streaming_headers_sent: false,
             h1_streaming: false,
             h1_streaming_remaining: None,
+            h1_stream_body: StreamBody::Chunked,
 
             #[cfg(feature = "net-ws-server")]
             ws_scratch: bytes::BytesMut::new(),
 
             #[cfg(feature = "net-ws-server")]
+            ws_frame_timeout: None,
+
+            #[cfg(feature = "net-ws-server")]
             is_ws,
         }
+    }
+
+    /// Once part of a WebSocket frame arrived, the rest must follow within
+    /// `timeout`. Waiting for the next frame is not limited.
+    #[cfg(feature = "net-ws-server")]
+    pub fn with_ws_frame_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.ws_frame_timeout = timeout;
+        self
     }
 
     #[inline]
@@ -145,7 +175,24 @@ impl<'a, S> H1SessionAsync<'a, S> {
         })
     }
 
+    /// Pick how the streamed body is delimited and set the framing headers:
+    /// no body for HEAD, 1xx, 204 and 304; Content-Length when the handler set
+    /// one; otherwise chunked for HTTP/1.1, and for HTTP/1.0 (which has no
+    /// chunked encoding) a body that ends when the connection closes.
     fn prepare_h1_streaming(&mut self) -> std::io::Result<()> {
+        self.h1_streaming = true;
+        self.h1_streaming_headers_sent = false;
+        self.h1_streaming_remaining = None;
+        if self.response_must_not_have_body() {
+            // A HEAD response may keep the Content-Length of the GET response.
+            if self.method != Method::HEAD {
+                self.rsp_headers.remove(header::CONTENT_LENGTH);
+            }
+            self.rsp_headers.remove(header::TRANSFER_ENCODING);
+            self.h1_stream_body = StreamBody::Empty;
+            return Ok(());
+        }
+
         let mut length = None;
         for value in self.rsp_headers.get_all(header::CONTENT_LENGTH) {
             let value = value.to_str().map_err(std::io::Error::other)?.trim();
@@ -172,14 +219,19 @@ impl<'a, S> H1SessionAsync<'a, S> {
                 header::CONTENT_LENGTH,
                 HeaderValue::from_str(&length.to_string()).map_err(std::io::Error::other)?,
             );
+            self.h1_stream_body = StreamBody::Length;
+        } else if self.version == Version::HTTP_10 {
+            self.rsp_headers.remove(header::TRANSFER_ENCODING);
+            // response_head then says Connection: close, and the server closes.
+            self.keep_alive = false;
+            self.h1_stream_body = StreamBody::UntilClose;
         } else {
             self.rsp_headers.insert(
                 header::TRANSFER_ENCODING,
                 HeaderValue::from_static("chunked"),
             );
+            self.h1_stream_body = StreamBody::Chunked;
         }
-        self.h1_streaming = true;
-        self.h1_streaming_headers_sent = false;
         Ok(())
     }
 
@@ -424,8 +476,8 @@ where
         }
 
         let remaining = self.remaining_after_chunk(data.len(), last)?;
-        let chunked = remaining.is_none();
-        if !data.is_empty() {
+        let chunked = self.h1_stream_body == StreamBody::Chunked;
+        if !data.is_empty() && self.h1_stream_body != StreamBody::Empty {
             if chunked {
                 use core::fmt::Write;
                 let mut s = heapless::String::<32>::new();
@@ -448,7 +500,7 @@ where
         Ok(())
     }
 
-    /// Async body send. Only unknown-length streams use chunk framing.
+    /// Async body send. Only an unknown length over HTTP/1.1 uses chunk framing.
     async fn send_h1_data_async(&mut self, data: &[u8], last: bool) -> std::io::Result<()> {
         use core::fmt::Write as _;
         use tokio::io::AsyncWriteExt;
@@ -466,8 +518,8 @@ where
         }
 
         let remaining = self.remaining_after_chunk(data.len(), last)?;
-        let chunked = remaining.is_none();
-        if !data.is_empty() {
+        let chunked = self.h1_stream_body == StreamBody::Chunked;
+        if !data.is_empty() && self.h1_stream_body != StreamBody::Empty {
             if chunked {
                 let mut s = heapless::String::<32>::new();
                 write!(&mut s, "{:X}\r\n", data.len()).map_err(std::io::Error::other)?;
@@ -549,15 +601,15 @@ where
                 self.start_h1_streaming()?;
             }
             // Only a chunked stream has a terminator; a fixed-length one must be complete.
-            match self.h1_streaming_remaining {
-                None => self.write_blocking(b"0\r\n\r\n")?,
-                Some(0) => {}
-                Some(_) => {
+            match (self.h1_stream_body, self.h1_streaming_remaining) {
+                (StreamBody::Chunked, _) => self.write_blocking(b"0\r\n\r\n")?,
+                (StreamBody::Length, Some(n)) if n != 0 => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "stream ended before Content-Length",
                     ));
                 }
+                _ => {}
             }
             self.sent = true;
             return Ok(());
@@ -662,6 +714,10 @@ where
             http::header::SEC_WEBSOCKET_ACCEPT,
             http::HeaderValue::from_str(&accept).map_err(std::io::Error::other)?,
         )?;
+        // Echo exactly one offered subprotocol; browsers reject a list or none.
+        if let Some(protocol) = ws::select_subprotocol(&self.req_headers) {
+            self.header(http::header::SEC_WEBSOCKET_PROTOCOL, protocol)?;
+        }
 
         // End response headers with empty body
         self.body(bytes::Bytes::new());
@@ -689,7 +745,13 @@ where
                 "ws_read_async before ws_accept_async",
             ));
         }
-        ws::ws_read_from_io(&mut self.stream, &mut self.ws_scratch, 1 << 20).await
+        ws::ws_read_frame(
+            &mut self.stream,
+            &mut self.ws_scratch,
+            1 << 20,
+            self.ws_frame_timeout,
+        )
+        .await
     }
 
     #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]

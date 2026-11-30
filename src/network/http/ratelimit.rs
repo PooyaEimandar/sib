@@ -77,6 +77,11 @@ impl<K: Hash + Eq + Clone> KeyedLimiter<K> {
         self.limiter.check_key_n(key, n)
     }
 
+    /// How long until the cells `not_until` refused become available.
+    pub fn wait_time(&self, not_until: &NotUntil) -> Duration {
+        not_until.wait_time_from(self.limiter.clock().now())
+    }
+
     /// Drop keys whose buckets have fully refilled, at most once per interval,
     /// so unverified credentials cannot grow memory forever.
     pub fn prune_if_due(&self) {
@@ -125,18 +130,98 @@ pub struct RLGuards {
     pub user_req: Arc<UserLimiter>,
 }
 
+/// Limiters that refill `*_per_sec` cells each second and hold at most
+/// `*_burst`. For other periods, build the quotas and use [`build_with_quotas`].
 pub fn build(
-    ip_window_sec: NonZeroU32,
-    ip_max_burst: NonZeroU32,
-    user_window_sec: NonZeroU32,
-    user_max_burst: NonZeroU32,
+    ip_per_sec: NonZeroU32,
+    ip_burst: NonZeroU32,
+    user_per_sec: NonZeroU32,
+    user_burst: NonZeroU32,
 ) -> RLGuards {
-    let ip_quota = Quota::per_second(ip_window_sec).allow_burst(ip_max_burst);
-    let user_quota = Quota::per_second(user_window_sec).allow_burst(user_max_burst);
+    build_with_quotas(
+        Quota::per_second(ip_per_sec).allow_burst(ip_burst),
+        Quota::per_second(user_per_sec).allow_burst(user_burst),
+    )
+}
+
+/// Limiters for any governor quota, such as `Quota::per_minute(n)`.
+pub fn build_with_quotas(ip_quota: Quota, user_quota: Quota) -> RLGuards {
     RLGuards {
         accept_ip: IpLimiter::shared(ip_quota),
         user_req: UserLimiter::shared(user_quota),
     }
+}
+
+/// A credential the client presented, before it is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential<'a> {
+    /// `Authorization: Bearer <token>`
+    Bearer(&'a str),
+    /// `Authorization: ApiKey <key>`, or `X-API-Key: <key>`
+    ApiKey(&'a str),
+}
+
+/// Maps a credential to the client that owns it, so the client keeps one bucket
+/// however many credentials it holds.
+///
+/// It runs on the request path for every request that carries a credential, so
+/// it should be fast and must not block: check a signature or a cache.
+pub trait CredentialVerifier: Send + Sync {
+    /// A stable id for the owner of `credential`, or `None` when it is unknown,
+    /// expired or malformed. An unknown credential is limited with its IP.
+    fn verify(&self, credential: Credential<'_>) -> Option<String>;
+}
+
+impl<F> CredentialVerifier for F
+where
+    F: Fn(Credential<'_>) -> Option<String> + Send + Sync,
+{
+    fn verify(&self, credential: Credential<'_>) -> Option<String> {
+        self(credential)
+    }
+}
+
+/// Owned form of [`Credential`], read from the request headers.
+enum PresentedCredential {
+    Bearer(String),
+    ApiKey(String),
+}
+
+impl PresentedCredential {
+    fn from_session<S: super::session::Session>(sess: &S) -> Option<Self> {
+        let authorization = sess
+            .req_header(&header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok().map(str::to_owned));
+        if let Some(h) = authorization {
+            if let Some(token) = h.strip_prefix("Bearer ") {
+                return Some(Self::Bearer(token.to_owned()));
+            }
+            if let Some(key) = h.strip_prefix("ApiKey ") {
+                return Some(Self::ApiKey(key.to_owned()));
+            }
+        }
+        sess.req_header(&HeaderName::from_static("x-api-key"))
+            .and_then(|v| v.to_str().ok().map(|k| Self::ApiKey(k.to_owned())))
+    }
+
+    fn as_credential(&self) -> Credential<'_> {
+        match self {
+            Self::Bearer(token) => Credential::Bearer(token),
+            Self::ApiKey(key) => Credential::ApiKey(key),
+        }
+    }
+}
+
+/// `prefix:` and the first 128 bits of SHA-256(`secret`) in hex, so limiter
+/// keys have a fixed size and never hold a credential.
+fn hashed_key(prefix: &str, secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(secret.as_bytes());
+    format!("{prefix}:{}", hex::encode(&digest[..16]))
+}
+
+fn ip_bucket_key(ip: IpAddr) -> String {
+    format!("ip:{ip}")
 }
 
 #[derive(Clone)]
@@ -146,25 +231,15 @@ pub struct RLKey {
 }
 
 impl RLKey {
+    /// A user-bucket key for the request, without verifying anything: a hash
+    /// of its credential, its rlid cookie value, or its client IP.
+    /// `RateLimitedService` verifies credentials and cookies before it trusts them.
     pub fn make_key<S: super::session::Session>(&self, sess: &S) -> String {
-        // Get Bearer or API Key
-        if let Some(h) = sess
-            .req_header(&http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok().map(|s| s.to_owned()))
-        {
-            if let Some(b) = h.strip_prefix("Bearer ") {
-                return format!("jwt:{b}");
-            }
-            if let Some(k) = h.strip_prefix("ApiKey ") {
-                return format!("key:{k}");
-            }
-        }
-        // try for X-API-Key header
-        if let Some(h) = sess
-            .req_header(&HeaderName::from_static("x-api-key"))
-            .and_then(|v| v.to_str().ok().map(|s| s.to_owned()))
-        {
-            return format!("key:{h}");
+        if let Some(credential) = PresentedCredential::from_session(sess) {
+            return match credential.as_credential() {
+                Credential::Bearer(token) => hashed_key("jwt", token),
+                Credential::ApiKey(key) => hashed_key("key", key),
+            };
         }
 
         // Signed cookie
@@ -182,23 +257,50 @@ impl RLKey {
         self.ip_key(sess)
     }
 
-    /// Key for the client address. The first X-Forwarded-For hop is trusted only
-    /// when the peer is a trusted proxy.
+    /// Key for the client address, see [`RLKey::client_ip`].
     pub fn ip_key<S: super::session::Session>(&self, sess: &S) -> String {
-        // If behind a trusted proxy, trust first X-Forwarded-For hop
-        let peer = *sess.peer_addr();
-        if self.trusted_proxies.contains(&peer)
-            && let Some(xff) = sess
-                .req_header(&HeaderName::from_static("x-forwarded-for"))
-                .and_then(|v| v.to_str().ok().map(|s| s.to_owned()))
-            && let Some(first) = xff.split(',').next().map(str::trim)
-        {
-            return format!("ip:{first}");
-        }
-
-        // Fallback to peer IP
-        format!("ip:{peer}")
+        ip_bucket_key(self.client_ip(sess))
     }
+
+    /// The client's address. From a trusted proxy, it is the nearest
+    /// X-Forwarded-For hop that is not itself a trusted proxy: hops further left
+    /// were written by the client and can be forged. Otherwise it is the peer.
+    pub fn client_ip<S: super::session::Session>(&self, sess: &S) -> IpAddr {
+        let peer = *sess.peer_addr();
+        if !self.trusted_proxies.contains(&peer) {
+            return peer;
+        }
+        let headers = sess.req_headers();
+        let hops: Vec<&str> = headers
+            .get_all(HeaderName::from_static("x-forwarded-for"))
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .collect();
+
+        let mut client = peer;
+        for hop in hops.iter().rev() {
+            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                break;
+            };
+            client = ip;
+            if !self.trusted_proxies.contains(&ip) {
+                break;
+            }
+        }
+        client
+    }
+}
+
+/// Request cost by method and path (without the query). A cost of 0 is free.
+type CostFn = dyn Fn(&http::Method, &str) -> u32 + Send + Sync;
+
+/// What `check` decided for one request.
+struct Decision {
+    allowed: bool,
+    /// When a denied client may retry; `None` if it can never be allowed.
+    retry_after: Option<Duration>,
+    set_cookie: Option<String>,
 }
 
 pub struct RateLimitedService<Svc> {
@@ -207,6 +309,9 @@ pub struct RateLimitedService<Svc> {
     ip_rl: Arc<IpLimiter>,
     key_policy: RLKey,
     rlid_signer: Arc<RlidSigner>,
+    rlid_cookie: bool,
+    verifier: Option<Arc<dyn CredentialVerifier>>,
+    cost: Option<Arc<CostFn>>,
 }
 
 impl<Svc> RateLimitedService<Svc> {
@@ -223,12 +328,50 @@ impl<Svc> RateLimitedService<Svc> {
             ip_rl,
             key_policy,
             rlid_signer,
+            rlid_cookie: true,
+            verifier: None,
+            cost: None,
         }
     }
 
+    /// Give each verified client its own user bucket. Without a verifier, or
+    /// when it returns `None`, a request with a credential uses its IP's bucket.
+    pub fn with_verifier(mut self, verifier: impl CredentialVerifier + 'static) -> Self {
+        self.verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// Share one verifier between services, such as one per worker.
+    pub fn with_shared_verifier(mut self, verifier: Arc<dyn CredentialVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+
+    /// Charge each request `cost(method, path)` cells from both buckets instead
+    /// of 1. A cost of 0 is not limited; a cost above a bucket's burst is
+    /// always refused.
+    pub fn with_cost(
+        mut self,
+        cost: impl Fn(&http::Method, &str) -> u32 + Send + Sync + 'static,
+    ) -> Self {
+        self.cost = Some(Arc::new(cost));
+        self
+    }
+
+    /// Neither read nor issue the rlid cookie: clients without a verified
+    /// credential share their IP's bucket, and no response sets a cookie.
+    pub fn without_rlid_cookie(mut self) -> Self {
+        self.rlid_cookie = false;
+        self
+    }
+
     #[cfg(feature = "net-h1-server")]
-    fn stamp_429_h1<S: super::session::Session>(sess: &mut S) -> std::io::Result<()> {
+    fn stamp_429_h1<S: super::session::Session>(
+        sess: &mut S,
+        retry_after: Option<Duration>,
+    ) -> std::io::Result<()> {
         let body = Bytes::from_static(b"Too Many Requests");
+        Self::retry_after_header(sess, retry_after)?;
         sess.status_code(StatusCode::TOO_MANY_REQUESTS)
             .header(
                 header::CONTENT_TYPE,
@@ -247,8 +390,12 @@ impl<Svc> RateLimitedService<Svc> {
         feature = "net-h2-server",
         all(feature = "net-h3-server", target_os = "linux")
     ))]
-    async fn stamp_429_async<S: super::session::Session>(sess: &mut S) -> std::io::Result<()> {
+    async fn stamp_429_async<S: super::session::Session>(
+        sess: &mut S,
+        retry_after: Option<Duration>,
+    ) -> std::io::Result<()> {
         let body = Bytes::from_static(b"Too Many Requests");
+        Self::retry_after_header(sess, retry_after)?;
         sess.status_code(StatusCode::TOO_MANY_REQUESTS)
             .header(
                 header::CONTENT_TYPE,
@@ -264,24 +411,80 @@ impl<Svc> RateLimitedService<Svc> {
             .await
     }
 
-    /// Charge the request to its user and IP buckets. Returns whether it is
-    /// allowed and the rlid `Set-Cookie` value to send, if any.
-    fn check<S: super::session::Session>(&self, sess: &S) -> (bool, Option<String>) {
-        let (verified_user_key, set_cookie) = self.user_key_and_cookie(sess);
-        let cascaded_key = {
-            let k = self.key_policy.make_key(sess);
-            if k.starts_with("ck:") {
-                // A forged or expired cookie must not buy a fresh bucket per request.
-                verified_user_key.unwrap_or_else(|| self.key_policy.ip_key(sess))
-            } else {
-                k
+    /// `Retry-After` in whole seconds, rounded up so a client that waits that
+    /// long is allowed.
+    fn retry_after_header<S: super::session::Session>(
+        sess: &mut S,
+        retry_after: Option<Duration>,
+    ) -> std::io::Result<()> {
+        if let Some(wait) = retry_after {
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            sess.header(header::RETRY_AFTER, header::HeaderValue::from(secs.max(1)))?;
+        }
+        Ok(())
+    }
+
+    /// Charge the request to its user and IP buckets.
+    fn check<S: super::session::Session>(&self, sess: &S) -> Decision {
+        let client_ip = self.key_policy.client_ip(sess);
+        let (user_key, set_cookie) = match PresentedCredential::from_session(sess) {
+            // A credential replaces the cookie identity. An unverified one must
+            // not buy a fresh bucket, so it is limited with its IP.
+            Some(credential) => {
+                let client = self
+                    .verifier
+                    .as_deref()
+                    .and_then(|v| v.verify(credential.as_credential()));
+                let key =
+                    client.map_or_else(|| ip_bucket_key(client_ip), |id| hashed_key("cid", &id));
+                (key, None)
             }
+            None if self.rlid_cookie => {
+                let (verified, set_cookie) = self.user_key_and_cookie(sess);
+                // A forged or expired cookie must not buy a fresh bucket per request.
+                (
+                    verified.unwrap_or_else(|| ip_bucket_key(client_ip)),
+                    set_cookie,
+                )
+            }
+            None => (ip_bucket_key(client_ip), None),
         };
 
-        let ip_key = *sess.peer_addr();
-        let user_ok = self.user_rl.check_key(&cascaded_key).is_ok();
-        let ip_ok = self.ip_rl.check_key(&ip_key).is_ok();
-        (user_ok && ip_ok, set_cookie)
+        let cost = match &self.cost {
+            Some(cost) => {
+                let path = sess.req_path();
+                let path = path.split_once('?').map_or(path.as_str(), |(p, _)| p);
+                cost(&sess.req_method(), path)
+            }
+            None => 1,
+        };
+        let Some(cost) = NonZeroU32::new(cost) else {
+            return Decision {
+                allowed: true,
+                retry_after: None,
+                set_cookie,
+            };
+        };
+
+        let user = charge(&self.user_rl, &user_key, cost);
+        let ip = charge(&self.ip_rl, &client_ip, cost);
+        let retry_after = match (user, ip) {
+            (Ok(()), Ok(())) => {
+                return Decision {
+                    allowed: true,
+                    retry_after: None,
+                    set_cookie,
+                };
+            }
+            (Err(Some(a)), Err(Some(b))) => Some(a.max(b)),
+            (Err(wait), Ok(())) | (Ok(()), Err(wait)) => wait,
+            (Err(_), Err(_)) => None,
+        };
+        Decision {
+            allowed: false,
+            retry_after,
+            set_cookie,
+        }
     }
 
     /// Returns the user key of a verified rlid cookie, plus a `Set-Cookie` value
@@ -337,20 +540,34 @@ impl<Svc> RateLimitedService<Svc> {
     }
 }
 
+/// Take `cost` cells from `key`'s bucket. On refusal, the error is how long to
+/// wait, or `None` when the cost exceeds the bucket's burst.
+fn charge<K: Hash + Eq + Clone>(
+    limiter: &KeyedLimiter<K>,
+    key: &K,
+    cost: NonZeroU32,
+) -> Result<(), Option<Duration>> {
+    match limiter.check_key_n(key, cost) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(not_until)) => Err(Some(limiter.wait_time(&not_until))),
+        Err(governor::InsufficientCapacity(_)) => Err(None),
+    }
+}
+
 #[cfg(feature = "net-h1-server")]
 impl<Svc> super::session::HService for RateLimitedService<Svc>
 where
     Svc: super::session::HService,
 {
     fn call<SE: super::session::Session>(&self, sess: &mut SE) -> std::io::Result<()> {
-        let (allowed, set_cookie) = self.check(sess);
+        let decision = self.check(sess);
 
-        if let Some(sc) = set_cookie.as_ref() {
+        if let Some(sc) = decision.set_cookie.as_ref() {
             let _ = sess.header_str("Set-Cookie", sc);
         }
 
-        if !allowed {
-            return Self::stamp_429_h1(sess);
+        if !decision.allowed {
+            return Self::stamp_429_h1(sess, decision.retry_after);
         }
         self.inner.call(sess)
     }
@@ -366,14 +583,14 @@ where
     Svc: super::session::HAsyncService,
 {
     async fn call<SE: super::session::Session>(&self, sess: &mut SE) -> std::io::Result<()> {
-        let (allowed, set_cookie) = self.check(sess);
+        let decision = self.check(sess);
 
-        if let Some(sc) = set_cookie.as_ref() {
+        if let Some(sc) = decision.set_cookie.as_ref() {
             let _ = sess.header_str("Set-Cookie", sc);
         }
 
-        if !allowed {
-            return Self::stamp_429_async(sess).await;
+        if !decision.allowed {
+            return Self::stamp_429_async(sess, decision.retry_after).await;
         }
         self.inner.call(sess).await
     }

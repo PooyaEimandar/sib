@@ -6,6 +6,8 @@ pub struct WTConfig {
     pub keep_alive_interval: std::time::Duration,
     /// Total time allowed for the QUIC handshake, CONNECT request and admission response.
     pub request_timeout: std::time::Duration,
+    /// Unused: `start_wt_tls` serves one shard, since WebTransport endpoints
+    /// cannot share a UDP port. Call `serve_wt_tls` once per socket for more.
     pub num_of_shards: usize,
     pub max_sessions: usize,
     /// Per-connection incoming datagram queue bytes. None keeps Quinn's default.

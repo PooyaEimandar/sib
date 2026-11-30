@@ -1,15 +1,41 @@
 //! Stamps the build with its UTC time, `vYYYY.MM.DD.HHMMSS`, as `SIB_BUILD_VERSION`.
 //! The standard library gives seconds since the Unix epoch; the calendar date is
 //! worked out here, so the build needs no date crate.
+//!
+//! A reproducible build sets `SOURCE_DATE_EPOCH` (seconds since the Unix epoch,
+//! see <https://reproducible-builds.org/specs/source-date-epoch/>); the stamp
+//! then uses that time instead of the clock.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
+    // Listing any rerun trigger replaces Cargo's default of rerunning on every
+    // package change, so name the sources too: the stamp still follows edits.
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=src");
+
+    let seconds = match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(seconds) => seconds,
+            Err(_) => {
+                println!(
+                    "cargo:warning=SOURCE_DATE_EPOCH={value:?} is not a whole number of seconds; using the current time"
+                );
+                now()
+            }
+        },
+        Err(_) => now(),
+    };
     let version = version(seconds);
     println!("cargo:rustc-env=SIB_BUILD_VERSION={version}");
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 fn version(unix_seconds: u64) -> String {

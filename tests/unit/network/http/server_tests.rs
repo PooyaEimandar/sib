@@ -1103,3 +1103,98 @@ fn test_h3_failed_stream_is_reset_not_finished() {
         .and_then(|resp| resp.bytes());
     assert!(body.is_err(), "truncated body was accepted: {body:?}");
 }
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn h1_tls_acceptor_sends_the_whole_chain_and_selects_http11() {
+    use super::make_h1_tls_acceptor;
+    use crate::{MtlsIdentity, network::http::server::H1Config};
+    use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+    let tls = MtlsIdentity::generate(&[], &[], false).unwrap();
+    // A fullchain.pem: the leaf, then the certificate that issued it.
+    let full_chain = format!("{}{}", tls.server_cert_pem, tls.ca_cert_pem);
+    let acceptor = make_h1_tls_acceptor(
+        &(None, full_chain.as_bytes(), tls.server_key_pem.as_bytes()),
+        &H1Config::default(),
+    )
+    .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut tls = acceptor.accept(stream).unwrap();
+        // Hold the connection until the client is done with it.
+        let _ = std::io::Read::read(&mut tls, &mut [0u8; 1]);
+    });
+
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    connector.set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let client = connector.build().connect("localhost", stream).unwrap();
+    assert_eq!(
+        client.ssl().selected_alpn_protocol(),
+        Some(&b"http/1.1"[..])
+    );
+    assert_eq!(
+        client.ssl().peer_cert_chain().map(|chain| chain.len()),
+        Some(2)
+    );
+    drop(client);
+    server.join().unwrap();
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn accept_backoff_doubles_up_to_a_second_and_resets_after_a_success() {
+    use super::AcceptBackoff;
+    use std::time::Duration;
+
+    let mut backoff = AcceptBackoff::default();
+    let delays: Vec<_> = (0..10).map(|_| backoff.next_delay()).collect();
+    assert_eq!(delays[..4], [5, 10, 20, 40].map(Duration::from_millis));
+    assert_eq!(delays[7], Duration::from_millis(640));
+    assert_eq!(delays[8..], [Duration::from_secs(1); 2]);
+    backoff.succeeded();
+    assert_eq!(backoff.next_delay(), Duration::from_millis(5));
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn socket_handles_map_onto_a_may_worker_that_can_spawn() {
+    let workers = may::config().get_workers().max(1);
+    for handle in [0, 1, workers - 1, workers, 6, 1023, usize::MAX] {
+        let worker = super::may_worker_for(handle);
+        assert!(worker < workers, "{handle} mapped to {worker} of {workers}");
+    }
+    // may 0.3.52 rejects a worker id outside the pool, which used to drop
+    // every accepted connection without a log line.
+    let spawned = may::go!(
+        may::coroutine::Builder::new().id(super::may_worker_for(usize::MAX)),
+        || 7
+    )
+    .expect("spawn on the mapped worker");
+    assert_eq!(spawned.join().unwrap(), 7);
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn session_slots_stop_at_the_limit_and_free_on_drop() {
+    use super::SessionSlot;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let first = SessionSlot::acquire(&live, 2).unwrap();
+    let second = SessionSlot::acquire(&live, 2).unwrap();
+    assert!(SessionSlot::acquire(&live, 2).is_none());
+    assert_eq!(live.load(Ordering::SeqCst), 2);
+    drop(first);
+    let third = SessionSlot::acquire(&live, 2).unwrap();
+    drop((second, third));
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}

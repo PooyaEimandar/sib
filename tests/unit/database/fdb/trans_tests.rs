@@ -112,3 +112,147 @@ fn owned_range_builder_preserves_tuning_options() {
     assert_eq!(borrowed.mode, FDBStreamingMode::Iterator);
     assert!(!borrowed.snapshot);
 }
+
+fn cluster_file() -> String {
+    std::env::var("SIB_FDB_CLUSTER_FILE").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "/usr/local/etc/foundationdb/fdb.cluster".into()
+        } else {
+            "/etc/foundationdb/fdb.cluster".into()
+        }
+    })
+}
+
+fn live_db_with(options: crate::database::fdb::db::FDBOptions) -> FDB {
+    crate::database::fdb::test_shared::fdb_test_network_start().expect("FDB network");
+    FDB::with_options(&cluster_file(), &options).expect("test database")
+}
+
+#[test]
+fn database_timeout_cancels_its_transactions() {
+    let db = live_db_with(crate::database::fdb::db::FDBOptions {
+        transaction_timeout: Some(std::time::Duration::from_millis(10)),
+        transaction_retry_limit: None,
+    });
+    let trx = FDBTransaction::new(&db).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let error = trx
+        .get_blocking_value_optional(b"sib-tests/timeout", false)
+        .unwrap_err();
+    // transaction_timed_out, which on_error does not retry.
+    assert_eq!(fdb_error_code(&error), Some(1031), "{error}");
+    assert!(trx.retry_or_fail_blocking(error).is_err());
+}
+
+#[test]
+fn database_retry_limit_bounds_run() {
+    let db = live_db_with(crate::database::fdb::db::FDBOptions {
+        transaction_timeout: None,
+        transaction_retry_limit: Some(2),
+    });
+    let mut attempts = 0;
+    let result = run(&db, |_trx| {
+        attempts += 1;
+        Ok(FDBTransactionOutcome::<()>::Retry(1020))
+    });
+    let error = result.expect_err("retry limit reached");
+    assert_eq!(fdb_error_code(&error), Some(1020), "{error}");
+    assert_eq!(attempts, 3, "one attempt plus two retries");
+}
+
+#[test]
+fn retry_or_fail_returns_other_errors_unchanged() {
+    let db = live_db();
+    let trx = FDBTransaction::new(&db).unwrap();
+    let error = trx
+        .retry_or_fail_blocking(std::io::Error::other("not from FDB"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "not from FDB");
+}
+
+#[test]
+fn get_many_returns_values_in_key_order() {
+    let db = live_db();
+    let a = b"sib-tests/get-many/a";
+    let b = b"sib-tests/get-many/b";
+    let c = b"sib-tests/get-many/c";
+    let trx = FDBTransaction::new(&db).unwrap();
+    trx.set(a, b"1").clear(b).set(c, b"3");
+    trx.commit_blocking().unwrap();
+
+    let trx = FDBTransaction::new(&db).unwrap();
+    let values = trx
+        .get_many_blocking(&[&a[..], &b[..], &c[..]], true)
+        .unwrap();
+    assert_eq!(values, vec![Some(b"1".to_vec()), None, Some(b"3".to_vec())]);
+    trx.clear(a).clear(c).commit_blocking().unwrap();
+}
+
+#[cfg(feature = "rt-tokio")]
+#[tokio::test]
+async fn get_many_async_returns_values_in_key_order() {
+    let db = live_db();
+    let a = b"sib-tests/get-many-async/a";
+    let b = b"sib-tests/get-many-async/b";
+    let trx = FDBTransaction::new(&db).unwrap();
+    trx.set(a, b"1").clear(b);
+    trx.commit_async().await.unwrap();
+
+    let trx = FDBTransaction::new(&db).unwrap();
+    let values = trx.get_many_async(&[&a[..], &b[..]], true).await.unwrap();
+    assert_eq!(values, vec![Some(b"1".to_vec()), None]);
+    trx.clear(a);
+    trx.commit_async().await.unwrap();
+}
+
+/// With one `may` worker, a coroutine waiting on FDB must leave the worker free:
+/// the watch below fires only when a second coroutine on that worker writes.
+#[cfg(feature = "rt-may")]
+#[test]
+fn may_wait_parks_only_the_coroutine() {
+    crate::init_global_poller(1, 1024 * 1024);
+    let db = std::sync::Arc::new(live_db());
+    let key = format!(
+        "sib-tests/may-wait/{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    let watcher = {
+        let db = std::sync::Arc::clone(&db);
+        let key = key.clone();
+        unsafe {
+            may::coroutine::spawn(move || {
+                let trx = FDBTransaction::new(&db).unwrap();
+                let watch = trx.watch(key.as_bytes()).unwrap();
+                trx.commit_blocking().unwrap();
+                watch.wait();
+                tx.send(watch.get_error_code()).unwrap();
+            })
+        }
+    };
+    let writer = {
+        let db = std::sync::Arc::clone(&db);
+        let key = key.clone();
+        unsafe {
+            may::coroutine::spawn(move || {
+                may::coroutine::sleep(std::time::Duration::from_millis(100));
+                let trx = FDBTransaction::new(&db).unwrap();
+                trx.set(key.as_bytes(), b"changed");
+                trx.commit_blocking().unwrap();
+            })
+        }
+    };
+
+    let code = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("watch fired");
+    assert_eq!(code, 0, "watch failed instead of seeing the write");
+    watcher.join().unwrap();
+    writer.join().unwrap();
+    let trx = FDBTransaction::new(&db).unwrap();
+    trx.clear(key.as_bytes()).commit_blocking().unwrap();
+}

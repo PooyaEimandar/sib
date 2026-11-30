@@ -26,14 +26,6 @@ impl Receiver {
     }
 
     fn build_pipeline(&self) -> std::io::Result<gst::Pipeline> {
-        if matches!(self.config.protocol, Protocol::SRT)
-            && !crate::stream::is_gst_launch_safe(&self.config.host)
-        {
-            return Err(std::io::Error::other(
-                "receiver host contains characters unsafe for a GStreamer pipeline description",
-            ));
-        }
-
         let srcsink = match self.config.protocol {
             Protocol::UDP => {
                 let decode = match self.config.codec {
@@ -46,13 +38,19 @@ impl Receiver {
                 )
             }
             Protocol::SRT => {
+                let host = crate::stream::validated_host(&self.config.host).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "receiver host must be an IP address or a DNS name",
+                    )
+                })?;
                 let decode = match self.config.codec {
                     Codec::H264 => "tsdemux ! h264parse ! avdec_h264",
                     Codec::AV1 => "matroskademux ! av1parse ! dav1ddec",
                 };
                 format!(
                     "srtsrc uri=\"srt://{}:{}?mode=caller&latency={}\" ! {}",
-                    self.config.host, self.config.port, self.config.latency_ms, decode
+                    host, self.config.port, self.config.latency_ms, decode
                 )
             }
         };
@@ -140,13 +138,9 @@ fn wait_for_shutdown(bus: &gst::Bus, stop_flag: &Mutex<bool>) -> std::io::Result
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(50)) {
             match msg.view() {
                 MessageView::Error(err) => {
-                    error!(
-                        "Error from {:?}: {} ({:?})",
-                        err.src().map(|s| s.path_string()),
-                        err.error(),
-                        err.debug()
-                    );
-                    break;
+                    let error = crate::stream::gst_error_to_io(err);
+                    error!("{error}");
+                    return Err(error);
                 }
                 MessageView::Eos(..) => {
                     info!("EOS received");

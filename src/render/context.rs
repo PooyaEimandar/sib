@@ -1,5 +1,9 @@
 use crate::render::runner::ExampleSettings;
-use std::{error::Error, fmt, sync::Arc};
+use std::{
+    error::Error,
+    fmt,
+    sync::{Arc, Mutex},
+};
 use wgpu::CurrentSurfaceTexture;
 use winit::{dpi::PhysicalSize, event_loop::OwnedDisplayHandle, window::Window};
 
@@ -78,6 +82,7 @@ pub struct RenderContext {
     pub surface_config: wgpu::SurfaceConfiguration,
     pub window: Arc<Window>,
     pub size: PhysicalSize<u32>,
+    device_lost: Arc<Mutex<Option<String>>>,
 }
 
 pub struct Frame {
@@ -132,6 +137,20 @@ impl RenderContext {
             })
             .await?;
 
+        let device_lost = Arc::new(Mutex::new(None));
+        {
+            let device_lost = device_lost.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                // Destroyed means this crate dropped the device on purpose.
+                if matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                    return;
+                }
+                if let Ok(mut slot) = device_lost.lock() {
+                    *slot = Some(format!("{reason:?}: {message}"));
+                }
+            });
+        }
+
         let surface_config = surface
             .get_default_config(&adapter, size.width, size.height)
             .ok_or_else(|| RenderError::message("adapter does not support this window surface"))?;
@@ -146,6 +165,7 @@ impl RenderContext {
             surface_config,
             window,
             size,
+            device_lost,
         })
     }
 
@@ -189,6 +209,19 @@ impl RenderContext {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
+    }
+
+    /// Returns an error once the GPU device has been lost. A lost device
+    /// cannot be recovered in place because every resource created by the
+    /// example belongs to it, so the runner stops with this error.
+    pub fn check_device(&self) -> RenderResult<()> {
+        match self.device_lost.lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(message) => Err(RenderError::message(format!("GPU device lost: {message}"))),
+                None => Ok(()),
+            },
+            Err(_) => Ok(()),
+        }
     }
 
     pub fn recreate_surface(&mut self) -> RenderResult<()> {

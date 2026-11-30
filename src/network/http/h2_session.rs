@@ -7,14 +7,20 @@ use std::{net::IpAddr, str::FromStr, time::Duration};
 pub struct H2Session {
     peer_addr: IpAddr,
     req: http::Request<RecvStream>,
+    req_body_max_bytes: usize,
+    req_body_read: usize,
     res: SendResponse<Bytes>,
     res_status: StatusCode,
     resp_headers: HeaderMap,
     resp_body: Bytes,
+    response_started: bool,
+    // longest wait for the peer to open its flow-control window
+    send_timeout: Option<Duration>,
 }
 
 pub struct H2Stream {
     stream: SendStream<Bytes>,
+    send_timeout: Option<Duration>,
 }
 
 impl H2Stream {
@@ -30,16 +36,10 @@ impl H2Stream {
         self.stream.reserve_capacity(size);
     }
 
+    /// Wait for send capacity. A peer that keeps the window shut for the
+    /// server's `io_timeout` gets the stream reset, and this fails with `TimedOut`.
     pub async fn next_capacity(&mut self) -> std::io::Result<usize> {
-        use futures_lite::future::poll_fn;
-        match poll_fn(|cx| self.stream.poll_capacity(cx)).await {
-            Some(res) => {
-                res.map_err(|e| std::io::Error::other(format!("failed to poll capacity: {e}")))
-            }
-            None => Err(std::io::Error::other(
-                "h2 stream capacity == None (reset/closed)",
-            )),
-        }
+        next_send_capacity(&mut self.stream, self.send_timeout).await
     }
 
     pub fn send_data(&mut self, data: Bytes, end_stream: bool) -> std::io::Result<()> {
@@ -53,6 +53,54 @@ impl H2Stream {
     }
 }
 
+/// Wait for send capacity on `send`, at most `limit`. A peer that never opens
+/// its flow-control window would otherwise hold the stream, and with it the
+/// connection, forever; on expiry the stream is reset.
+async fn next_send_capacity(
+    send: &mut SendStream<Bytes>,
+    limit: Option<Duration>,
+) -> std::io::Result<usize> {
+    use futures_lite::future::poll_fn;
+
+    let wait = poll_fn(|cx| send.poll_capacity(cx));
+    let polled = match limit {
+        Some(limit) => match within(limit, wait).await {
+            Some(polled) => polled,
+            None => {
+                send.send_reset(h2::Reason::CANCEL);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "h2 peer kept its flow-control window shut",
+                ));
+            }
+        },
+        None => wait.await,
+    };
+    match polled {
+        Some(capacity) => {
+            capacity.map_err(|e| std::io::Error::other(format!("failed to poll capacity: {e}")))
+        }
+        None => Err(std::io::Error::other(
+            "h2 stream capacity == None (reset/closed)",
+        )),
+    }
+}
+
+/// `fut`, or `None` once `limit` has passed.
+async fn within<F: std::future::Future>(limit: Duration, fut: F) -> Option<F::Output> {
+    let expired = async {
+        cfg_if::cfg_if! {
+            if #[cfg(all(target_os = "linux", feature = "rt-glommio"))] {
+                glommio::timer::Timer::new(limit).await;
+            } else {
+                tokio::time::sleep(limit).await;
+            }
+        }
+        None
+    };
+    futures_lite::future::or(async { Some(fut.await) }, expired).await
+}
+
 impl H2Session {
     pub fn new(
         peer_addr: IpAddr,
@@ -62,10 +110,77 @@ impl H2Session {
         Self {
             peer_addr,
             req,
+            req_body_max_bytes: crate::network::http::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
+            req_body_read: 0,
             res,
             res_status: StatusCode::OK,
             resp_headers: HeaderMap::new(),
             resp_body: Bytes::new(),
+            response_started: false,
+            send_timeout: None,
+        }
+    }
+
+    /// Bound each wait for the peer's flow-control window (`None`: no bound).
+    pub(crate) fn with_send_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.send_timeout = timeout;
+        self
+    }
+
+    /// Limit the request body `req_body_async` will return.
+    pub fn with_max_request_body_bytes(mut self, max: usize) -> Self {
+        self.req_body_max_bytes = max;
+        self
+    }
+
+    /// Run `service` on this stream. A declared body over the limit gets a 413
+    /// without calling the service, as does a handler that fails with
+    /// [`RequestBodyTooLarge`] before it starts its response.
+    ///
+    /// [`RequestBodyTooLarge`]: crate::network::http::session::RequestBodyTooLarge
+    pub(crate) async fn serve<T: crate::network::http::session::HAsyncService>(
+        mut self,
+        service: &T,
+    ) {
+        use crate::network::http::session::RequestBodyTooLarge;
+
+        if self
+            .declared_body_len()
+            .is_some_and(|len| len > self.req_body_max_bytes)
+        {
+            self.send_payload_too_large();
+            return;
+        }
+        if let Err(e) = service.call(&mut self).await {
+            if RequestBodyTooLarge::is(&e) && !self.response_started {
+                self.send_payload_too_large();
+            } else {
+                tracing::error!("h2 service error: {e}");
+            }
+        }
+    }
+
+    fn declared_body_len(&self) -> Option<usize> {
+        self.req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Answer 413 and end the stream. Dropping the request body afterwards makes
+    /// h2 send RST_STREAM(NO_ERROR), which tells the client to stop uploading.
+    fn send_payload_too_large(&mut self) {
+        let mut rsp = http::Response::new(());
+        *rsp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        rsp.headers_mut()
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        self.response_started = true;
+        if let Err(e) = self.res.send_response(rsp, true) {
+            tracing::debug!("h2 413 not sent: {e}");
         }
     }
 }
@@ -142,7 +257,13 @@ impl Session for H2Session {
 
     #[inline]
     async fn req_body_async(&mut self, timeout: Duration) -> Option<std::io::Result<Bytes>> {
+        use crate::network::http::session::RequestBodyTooLarge;
         use futures_lite::future::race;
+
+        let limit = self.req_body_max_bytes;
+        if self.req_body_read > limit {
+            return Some(Err(RequestBodyTooLarge { limit }.into_io()));
+        }
         let data_fut = async {
             match self.req.body_mut().data().await {
                 Some(Ok(bytes)) => {
@@ -153,6 +274,10 @@ impl Session for H2Session {
                         .release_capacity(bytes.len())
                     {
                         return Some(Err(std::io::Error::other(error)));
+                    }
+                    self.req_body_read = self.req_body_read.saturating_add(bytes.len());
+                    if self.req_body_read > limit {
+                        return Some(Err(RequestBodyTooLarge { limit }.into_io()));
                     }
                     Some(Ok(bytes))
                 }
@@ -214,6 +339,7 @@ impl Session for H2Session {
             .body(())
             .map_err(|e| std::io::Error::other(format!("failed to build body response: {e}")))?;
 
+        self.response_started = true;
         let send = self
             .res
             .send_response(resp, false)
@@ -222,7 +348,10 @@ impl Session for H2Session {
         self.res_status = StatusCode::OK;
         self.resp_body = Bytes::new();
 
-        Ok(H2Stream { stream: send })
+        Ok(H2Stream {
+            stream: send,
+            send_timeout: self.send_timeout,
+        })
     }
 
     #[inline]
@@ -350,6 +479,7 @@ impl Session for H2Session {
             .body(())
             .map_err(|e| std::io::Error::other(format!("build resp: {e}")))?;
 
+        self.response_started = true;
         let mut send = self
             .res
             .send_response(resp, false)
@@ -366,7 +496,6 @@ impl Session for H2Session {
 
     #[inline]
     async fn eom_async(&mut self) -> std::io::Result<()> {
-        use futures_lite::future::poll_fn;
         use std::io;
 
         let mut builder = http::Response::builder().status(self.res_status);
@@ -383,6 +512,7 @@ impl Session for H2Session {
         let mut body = std::mem::take(&mut self.resp_body);
         let end_on_headers = body.is_empty();
 
+        self.response_started = true;
         let mut send = self
             .res
             .send_response(resp, end_on_headers)
@@ -397,11 +527,7 @@ impl Session for H2Session {
 
         while !body.is_empty() {
             let cap = if send.capacity() == 0 {
-                match poll_fn(|cx| send.poll_capacity(cx)).await {
-                    Some(Ok(n)) => n,
-                    Some(Err(e)) => return Err(io::Error::other(format!("poll_capacity: {e}"))),
-                    None => return Err(io::Error::other("stream closed while sending")),
-                }
+                next_send_capacity(&mut send, self.send_timeout).await?
             } else {
                 send.capacity()
             };

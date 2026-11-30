@@ -36,8 +36,14 @@ impl Sender {
         })
     }
 
-    fn build_sink(cfg: &Config) -> String {
-        match cfg.protocol {
+    fn build_sink(cfg: &Config) -> std::io::Result<String> {
+        let host = crate::stream::validated_host(&cfg.host).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sender host must be an IP address or a DNS name",
+            )
+        })?;
+        Ok(match cfg.protocol {
             Protocol::UDP => {
                 let payloader = if cfg.codec == Codec::H264 {
                     "rtph264pay config-interval=1 pt=96"
@@ -46,7 +52,8 @@ impl Sender {
                 };
                 format!(
                     " {payloader} ! udpsink host={} port={} sync=false",
-                    cfg.host, cfg.port
+                    host.trim_start_matches('[').trim_end_matches(']'),
+                    cfg.port
                 )
             }
             Protocol::SRT => {
@@ -58,10 +65,10 @@ impl Sender {
                 let latency = ((cfg.ping as f64 * 3.5).round() as u64).clamp(50, 8000);
                 format!(
                     " {payloader} ! srtsink uri=\"srt://{}:{}?mode=listener&latency={}\"",
-                    cfg.host, cfg.port, latency
+                    host, cfg.port, latency
                 )
             }
-        }
+        })
     }
 
     pub fn run(&mut self) -> std::io::Result<()> {
@@ -90,12 +97,10 @@ impl Sender {
                 match msg.view() {
                     gst::MessageView::Eos(..) => break,
                     gst::MessageView::Error(err) => {
-                        error!(
-                            "Error from {:?}: {}",
-                            err.src().map(|s| s.path_string()),
-                            err.error()
-                        );
-                        break;
+                        let error = crate::stream::gst_error_to_io(err);
+                        error!("{error}");
+                        let _ = pipeline.set_state(gst::State::Null);
+                        return Err(error);
                     }
                     _ => {}
                 }
@@ -145,6 +150,8 @@ impl Sender {
                 cfg.bitrate = br;
                 if !needs_restart && let Some(enc) = pipeline.by_name("encoder") {
                     if cfg.codec == Codec::H264 {
+                        let br = clamp_to_pspec(&enc, "bitrate", br);
+                        cfg.bitrate = br;
                         enc.set_property("bitrate", br);
                         info!("GStreamer x264 bitrate updated to {br} kbps");
                     } else {
@@ -188,11 +195,7 @@ impl Sender {
             .lock()
             .map_err(|e| std::io::Error::other(format!("could not lock gstreamer config: {e}")))?;
 
-        if !crate::stream::is_gst_launch_safe(&cfg.host) {
-            return Err(std::io::Error::other(
-                "sender host contains characters unsafe for a GStreamer pipeline description",
-            ));
-        }
+        let sink = Self::build_sink(&cfg)?;
 
         let video_src = if cfg!(target_os = "macos") {
             "avfvideosrc capture-screen=true"
@@ -205,16 +208,16 @@ impl Sender {
         };
 
         let pipeline_str = if cfg.codec == Codec::AV1 {
-            let crf = match (cfg.width * cfg.height, cfg.bitrate) {
+            let crf = match (u64::from(cfg.width) * u64::from(cfg.height), cfg.bitrate) {
                 // ≤360p (e.g., 640×360 or less)
-                (res, b) if res <= 640 * 360 => match b {
+                (res, b) if res <= 640u64 * 360 => match b {
                     0..=500 => 40,
                     501..=800 => 35,
                     801..=1500 => 30,
                     _ => 28,
                 },
                 // 480p–720p range
-                (res, b) if res <= 1280 * 720 => match b {
+                (res, b) if res <= 1280u64 * 720 => match b {
                     0..=500 => 38,
                     501..=800 => 33,
                     801..=1500 => 28,
@@ -237,7 +240,7 @@ impl Sender {
                 f = cfg.fps,
                 w = cfg.width,
                 h = cfg.height,
-                sink = Self::build_sink(&cfg),
+                sink = sink,
             )
         } else {
             // videotestsrc is-live=true
@@ -248,7 +251,7 @@ impl Sender {
                 w = cfg.width,
                 h = cfg.height,
                 b = cfg.bitrate,
-                sink = Self::build_sink(&cfg),
+                sink = sink,
             )
         };
 
@@ -263,6 +266,28 @@ impl Sender {
             .downcast::<gst::Pipeline>()
             .map_err(|e| std::io::Error::other(format!("Not a pipeline: {e:?}")))
     }
+}
+
+/// Clamps `value` into the range the element's `u32`/`i32` property allows, so
+/// `set_property` cannot panic on an out-of-range value.
+fn clamp_to_pspec(element: &gst::Element, name: &str, value: u32) -> u32 {
+    let Some(pspec) = element.find_property(name) else {
+        return value;
+    };
+    let (min, max) = if let Some(p) = pspec.downcast_ref::<gstreamer::glib::ParamSpecUInt>() {
+        (u64::from(p.minimum()), u64::from(p.maximum()))
+    } else if let Some(p) = pspec.downcast_ref::<gstreamer::glib::ParamSpecInt>() {
+        (
+            u64::try_from(p.minimum()).unwrap_or(0),
+            u64::try_from(p.maximum()).unwrap_or(0),
+        )
+    } else {
+        return value;
+    };
+    let v = u64::from(value);
+    let v = if v > max { max } else { v };
+    let v = if v < min { min } else { v };
+    u32::try_from(v).unwrap_or(value)
 }
 
 #[cfg(test)]

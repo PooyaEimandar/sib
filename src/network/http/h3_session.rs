@@ -36,7 +36,7 @@ impl H3Session {
         Self {
             peer_addr,
             req,
-            req_body_max_bytes: 4 * 1024 * 1024, // 4MB
+            req_body_max_bytes: crate::network::http::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
             req_body_done: false,
             stream,
             res_status: StatusCode::OK,
@@ -44,6 +44,12 @@ impl H3Session {
             resp_body: Bytes::new(),
             finished: false,
         }
+    }
+
+    /// Limit the request body `req_body_async` will return.
+    pub fn with_max_request_body_bytes(mut self, max: usize) -> Self {
+        self.req_body_max_bytes = max;
+        self
     }
 }
 
@@ -130,7 +136,28 @@ impl Session for H3Session {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut out = bytes::BytesMut::with_capacity(self.req_body_max_bytes);
+        // Size from the declared length, not the limit: most bodies are small.
+        let declared = self
+            .req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        if declared.is_some_and(|len| len > self.req_body_max_bytes) {
+            let _ = self
+                .stream
+                .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            return Some(Err(crate::network::http::session::RequestBodyTooLarge {
+                limit: self.req_body_max_bytes,
+            }
+            .into_io()));
+        }
+        let mut out = bytes::BytesMut::with_capacity(
+            declared
+                .unwrap_or(0)
+                .min(self.req_body_max_bytes)
+                .min(64 * 1024),
+        );
 
         loop {
             let remain = deadline.saturating_duration_since(Instant::now());
@@ -185,7 +212,10 @@ impl Session for H3Session {
                         let _ = self
                             .stream
                             .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                        return Some(Err(std::io::Error::other("payload too large")));
+                        return Some(Err(crate::network::http::session::RequestBodyTooLarge {
+                            limit: self.req_body_max_bytes,
+                        }
+                        .into_io()));
                     }
                     out.extend_from_slice(&chunk);
                 }

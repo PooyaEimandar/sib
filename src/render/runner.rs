@@ -138,6 +138,10 @@ struct Application {
     state: AppState,
     pending_example: Option<Box<dyn Example>>,
     error: Option<RenderError>,
+    /// While the surface is occluded or timing out, redraws are paused until
+    /// this instant so the event loop sleeps instead of spinning.
+    #[cfg(not(target_arch = "wasm32"))]
+    redraw_paused_until: Option<std::time::Instant>,
     #[cfg(target_arch = "wasm32")]
     proxy: EventLoopProxy<RenderEvent>,
 }
@@ -152,6 +156,7 @@ impl Application {
             state: AppState::New,
             pending_example: Some(Box::new(example)),
             error: None,
+            redraw_paused_until: None,
         }
     }
 
@@ -330,9 +335,17 @@ impl ApplicationHandler<RenderEvent> for Application {
             WindowEvent::Resized(size) => {
                 context.resize(size);
                 example.resize(context, size);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.redraw_paused_until = None;
+                }
                 context.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                if let Err(error) = context.check_device() {
+                    self.fail(event_loop, error);
+                    return;
+                }
                 example.update(context);
 
                 let Some(frame) = (match context.acquire_frame() {
@@ -369,6 +382,16 @@ impl ApplicationHandler<RenderEvent> for Application {
                         }
                         context.submit(encoder);
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        // Occluded, timed out, or just reconfigured: retry
+                        // after a short sleep instead of spinning a core.
+                        let until =
+                            std::time::Instant::now() + std::time::Duration::from_millis(100);
+                        self.redraw_paused_until = Some(until);
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(until));
+                    }
+                    #[cfg(target_arch = "wasm32")]
                     context.window.request_redraw();
                     return;
                 };
@@ -407,7 +430,17 @@ impl ApplicationHandler<RenderEvent> for Application {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(until) = self.redraw_paused_until {
+            if std::time::Instant::now() < until {
+                return;
+            }
+            self.redraw_paused_until = None;
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = event_loop;
         self.request_redraw();
     }
 }

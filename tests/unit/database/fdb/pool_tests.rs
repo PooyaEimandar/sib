@@ -499,3 +499,60 @@ fn test_fdb_run_transaction_retry_branch_is_executed() {
     })
     .expect("verify commit failed");
 }
+
+/// Two slots released at once while two waiters queue must wake both waiters.
+/// A lost wake-up leaves one asleep until its timeout although a slot is free.
+#[cfg(feature = "rt-tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fdb_pool_released_slots_always_reach_waiters() {
+    let pool =
+        std::sync::Arc::new(Pool::new_with(NonZeroU64::new(2).unwrap(), |_| Ok(())).unwrap());
+
+    for round in 0..300 {
+        let held = [pool.try_acquire().unwrap(), pool.try_acquire().unwrap()];
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = std::sync::Arc::clone(&pool);
+                tokio::spawn(async move { pool.acquire(Duration::from_secs(2)).await.map(drop) })
+            })
+            .collect();
+        if round % 2 == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Release both slots at the same time from two threads.
+        std::thread::scope(|scope| {
+            for loan in held {
+                scope.spawn(move || drop(loan));
+            }
+        });
+        for waiter in waiters {
+            waiter
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("round {round}: waiter missed a free slot: {e}"));
+        }
+    }
+
+    // Every permit came back with its slot.
+    let _a = pool.try_acquire().expect("slot a");
+    let _b = pool.try_acquire().expect("slot b");
+    assert!(pool.try_acquire().is_none());
+}
+
+/// A waiter queued before a release gets the slot ahead of later callers.
+#[cfg(feature = "rt-tokio")]
+#[tokio::test]
+async fn test_fdb_pool_waiter_gets_released_slot() {
+    let pool =
+        std::sync::Arc::new(Pool::new_with(NonZeroU64::new(1).unwrap(), |_| Ok(7u32)).unwrap());
+    let held = pool.try_acquire().unwrap();
+    let waiter = {
+        let pool = std::sync::Arc::clone(&pool);
+        tokio::spawn(async move { pool.acquire(Duration::from_secs(2)).await.map(|loan| *loan) })
+    };
+    tokio::task::yield_now().await;
+    drop(held);
+    // The released permit is already assigned to the queued waiter.
+    assert!(pool.try_acquire().is_none());
+    assert_eq!(waiter.await.unwrap().unwrap(), 7);
+}

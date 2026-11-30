@@ -419,3 +419,29 @@ async fn async_frame_limit_fails_without_reading_the_payload() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(scratch.len(), 4);
 }
+
+#[test]
+fn only_the_first_offered_subprotocol_is_selected() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(select_subprotocol(&headers), None);
+
+    headers.insert(
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        http::HeaderValue::from_static(" , token.abc-123 , chat"),
+    );
+    headers.append(
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        http::HeaderValue::from_static("superchat"),
+    );
+    assert_eq!(
+        select_subprotocol(&headers).unwrap(),
+        http::HeaderValue::from_static("token.abc-123")
+    );
+
+    // A first offer that is not a token is not echoed, nor is a later one picked.
+    headers.insert(
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        http::HeaderValue::from_static("a b, chat"),
+    );
+    assert_eq!(select_subprotocol(&headers), None);
+}

@@ -2,19 +2,18 @@
 use crate::network::http::server::H1Config;
 use crate::network::http::session::Session;
 use crate::network::http::{
-    file::{EncodingType, FileInfo},
+    file::{EncodingType, FileCache},
     server::HFactory,
 };
-use dashmap::DashMap;
 use std::sync::OnceLock;
 
 struct FileServer<T>(pub T);
 
 struct FileService;
 
-static FILE_CACHE: OnceLock<DashMap<String, FileInfo>> = OnceLock::new();
-fn get_cache() -> &'static DashMap<String, FileInfo> {
-    FILE_CACHE.get_or_init(|| DashMap::with_capacity(128))
+static FILE_CACHE: OnceLock<FileCache> = OnceLock::new();
+fn get_cache() -> &'static FileCache {
+    FILE_CACHE.get_or_init(|| FileCache::with_capacity(128))
 }
 
 #[test]
@@ -44,7 +43,7 @@ fn cached_file_refresh_does_not_deadlock() {
         }
     }
 
-    async fn response(path: &PathBuf, cache: &file::FileCache) -> String {
+    async fn response(path: &std::path::Path, cache: &file::FileCache) -> String {
         // The small response fits in the buffer without a concurrent reader.
         let (mut server, mut client) = tokio::io::duplex(16 * 1024);
         let mut session = H1SessionAsync::new(
@@ -472,6 +471,21 @@ fn malformed_and_unsupported_ranges_are_ignored() {
 }
 
 #[test]
+fn a_path_that_cannot_be_canonicalized_is_keyed_by_its_absolute_path() {
+    let missing = std::path::Path::new("sib-missing-dir/asset.txt");
+    assert!(std::fs::canonicalize(missing).is_err());
+    assert_eq!(
+        &*super::cache_path(missing).unwrap(),
+        std::env::current_dir().unwrap().join(missing)
+    );
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(
+        &*super::cache_path(&here).unwrap(),
+        std::fs::canonicalize(&here).unwrap()
+    );
+}
+
+#[test]
 fn safe_join_confines_to_root() {
     use crate::network::http::file::safe_join;
     use std::path::{Path, PathBuf};
@@ -506,6 +520,16 @@ fn safe_join_confines_to_root() {
     );
     // NUL byte rejected.
     assert_eq!(safe_join(root, "a\0b"), None);
+    // A query or fragment never names a different file, whichever session
+    // passed the request path in.
+    assert_eq!(
+        safe_join(root, "/a/b.txt?v=2#top"),
+        Some(PathBuf::from("/srv/www/a/b.txt"))
+    );
+    assert_eq!(
+        safe_join(root, "/a/b.txt#?v=2"),
+        Some(PathBuf::from("/srv/www/a/b.txt"))
+    );
 }
 
 #[test]

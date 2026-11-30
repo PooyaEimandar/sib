@@ -54,10 +54,26 @@ impl FDBFuture {
         unsafe { fdb_future_is_ready(self.as_ptr()) != 0 }
     }
 
+    /// Block the calling OS thread until the future is ready. Prefer `wait`,
+    /// which parks only the coroutine when called from a `may` coroutine.
     pub fn block_until_ready(&self) {
         unsafe {
             fdb_future_block_until_ready(self.as_ptr());
         }
+    }
+
+    /// Wait until the future is ready.
+    ///
+    /// Inside a `may` coroutine (feature `rt-may`) this parks only the coroutine
+    /// and FoundationDB's network thread wakes it, so the worker thread keeps
+    /// running other coroutines. Elsewhere it blocks the calling thread.
+    pub fn wait(&self) {
+        #[cfg(feature = "rt-may")]
+        if may::coroutine::is_coroutine() {
+            may_wait::park_until_ready(self);
+            return;
+        }
+        self.block_until_ready();
     }
 
     pub fn get_error_code(&self) -> i32 {
@@ -106,6 +122,49 @@ impl Drop for FDBFuture {
         unsafe {
             foundationdb_sys::fdb_future_destroy(self.as_ptr());
         }
+    }
+}
+
+// --- Cooperative readiness for `may` coroutines -----------------------------------
+#[cfg(feature = "rt-may")]
+mod may_wait {
+    use super::FDBFuture;
+    use foundationdb_sys::{FDBFuture as FDBFutureRaw, fdb_future_set_callback};
+    use std::os::raw::c_void;
+
+    type Wake = may::sync::mpsc::Sender<()>;
+
+    /// Park the current coroutine until `fut` is ready.
+    pub(super) fn park_until_ready(fut: &FDBFuture) {
+        if fut.is_ready() {
+            return;
+        }
+        let (tx, rx) = may::sync::mpsc::channel::<()>();
+        // One boxed sender goes to FDB; `on_ready` reclaims it when it fires.
+        let raw = Box::into_raw(Box::new(tx));
+        let rc = unsafe { fdb_future_set_callback(fut.as_ptr(), Some(on_ready), raw.cast()) };
+        if rc != 0 {
+            // Registration failed, so the callback never runs: reclaim the sender
+            // and fall back to blocking the thread.
+            drop(unsafe { Box::from_raw(raw) });
+            fut.block_until_ready();
+            return;
+        }
+        // The callback fires exactly once, possibly already inside
+        // `set_callback`; the channel keeps that signal until we receive it.
+        let _ = rx.recv();
+    }
+
+    /// Reclaim the sender handed to FDB and wake the parked coroutine. A send
+    /// to a coroutine that stopped waiting fails harmlessly. Never unwind
+    /// across the FFI boundary.
+    unsafe extern "C" fn on_ready(_f: *mut FDBFutureRaw, param: *mut c_void) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `param` is the pointer produced by `Box::into_raw` in
+            // `park_until_ready`, handed to exactly this callback, which runs once.
+            let tx = unsafe { Box::from_raw(param.cast::<Wake>()) };
+            let _ = tx.send(());
+        }));
     }
 }
 

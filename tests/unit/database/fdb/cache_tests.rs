@@ -153,6 +153,8 @@ async fn gc_loop_survives_a_busy_pool_and_drains_a_backlog() {
     let mut cache = BucketTtlCache::new(pool.clone(), ns.as_bytes());
     cache.bucket_ms = 50;
     cache.lazy_expiration_ms = 0;
+    // Passes give up on a busy pool quickly, so the loop below sees failures.
+    cache.loan_timeout = Duration::from_millis(20);
 
     // Expired rows spread over several buckets.
     let keys: [&[u8]; 3] = [b"g0", b"g1", b"g2"];
@@ -164,7 +166,8 @@ async fn gc_loop_survives_a_busy_pool_and_drains_a_backlog() {
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
 
-    // While the only handle is taken, every pass fails; the loop must keep running.
+    // While the only handle is taken, every pass times out waiting for it; the
+    // loop must keep running.
     let loan = pool.try_loan().expect("single pool handle");
     let busy = tokio::time::timeout(
         Duration::from_millis(150),
@@ -507,4 +510,209 @@ fn gc_skips_empty_buckets_after_the_checkpoint() {
     cache.bucket_ms = 1000;
     assert!(cache.gc_once().unwrap());
     assert_gc_deleted_data(&pool, &data);
+}
+
+/// Seed `count` expired rows into one old bucket in a single transaction.
+fn seed_expired_bucket(pool: &FDBPool, ns: &[u8], count: usize) -> (u64, Vec<Vec<u8>>) {
+    use crate::database::fdb::trans::FDBTransaction;
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    let expiry = now_ms() - 600_000;
+    let bucket = bucket_of(expiry, 1000);
+    let mut value = expiry.to_be_bytes().to_vec();
+    value.extend_from_slice(b"expired");
+    trx.clear(&k_gc_checkpoint_for(ns));
+    let mut data_keys = Vec::with_capacity(count);
+    for i in 0..count {
+        let key = format!("row-{i}");
+        let data = k_data_for(ns, key.as_bytes());
+        trx.set(&data, &value)
+            .set(&k_ttl_for(ns, bucket, key.as_bytes()), b"");
+        data_keys.push(data);
+    }
+    trx.commit_blocking().unwrap();
+    (bucket, data_keys)
+}
+
+/// Every seeded data row and every TTL row of `bucket` must be gone.
+fn assert_bucket_collected(pool: &FDBPool, ns: &[u8], bucket: u64, data_keys: &[Vec<u8>]) {
+    use crate::database::fdb::trans::FDBTransaction;
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    let values = trx.get_many_blocking(data_keys, true).unwrap();
+    assert!(
+        values.iter().all(Option::is_none),
+        "expired data rows remain"
+    );
+    let (start, end) = pfx_bucket_for(ns, bucket).unwrap();
+    let (rows, _) = trx
+        .get_range_blocking(&crate::database::fdb::trans::FDBRange::exact_prefix(
+            &start, &end, 10,
+        ))
+        .unwrap();
+    assert!(rows.is_empty(), "TTL rows remain");
+}
+
+#[cfg(feature = "rt-tokio")]
+#[tokio::test]
+async fn gc_collects_a_bucket_over_several_batches() {
+    let pool = start_network_and_pool().expect("test database");
+    let ns = format!("gc-batches-async-{}", now_ms());
+    let (bucket, data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1_250);
+    let mut cache = BucketTtlCache::new(pool.clone(), ns.as_bytes());
+    cache.bucket_ms = 1000;
+    cache.gc_batch = 500;
+    assert!(cache.gc_once().await.unwrap());
+    assert_bucket_collected(&pool, ns.as_bytes(), bucket, &data_keys);
+}
+
+#[cfg(feature = "rt-may")]
+#[test]
+fn gc_collects_a_bucket_over_several_batches() {
+    let pool = start_network_and_pool().expect("test database");
+    let ns = format!("gc-batches-blocking-{}", now_ms());
+    let (bucket, data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1_250);
+    let mut cache = BucketTtlCache::new(pool.clone(), ns.as_bytes());
+    cache.bucket_ms = 1000;
+    cache.gc_batch = 500;
+    assert!(cache.gc_once().unwrap());
+    assert_bucket_collected(&pool, ns.as_bytes(), bucket, &data_keys);
+}
+
+/// GC reads data rows with snapshot reads. A row refreshed by `set` after that
+/// read must make the GC commit conflict instead of being deleted.
+#[test]
+fn gc_batch_conflicts_with_a_concurrent_refresh() {
+    use crate::database::fdb::trans::{FDBRange, FDBTransaction, fdb_error_code};
+    let pool = start_network_and_pool().expect("test database");
+    let ns = format!("gc-conflict-{}", now_ms());
+    let (bucket, data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1);
+    let (start, end) = pfx_bucket_for(ns.as_bytes(), bucket).unwrap();
+    let gc_loan = pool.try_loan().unwrap();
+    let writer_loan = pool.try_loan().unwrap();
+
+    let gc = FDBTransaction::new(&gc_loan).unwrap();
+    let (rows, _) = gc
+        .get_range_blocking(&FDBRange::exact_prefix(&start, &end, 10))
+        .unwrap();
+    let targets = gc_targets(ns.as_bytes(), bucket, &rows);
+    let values = gc.get_many_blocking(&targets, true).unwrap();
+
+    // A concurrent `set` refreshes the row after GC read it as expired.
+    let mut fresh = (now_ms() + 600_000).to_be_bytes().to_vec();
+    fresh.extend_from_slice(b"fresh");
+    let writer = FDBTransaction::new(&writer_loan).unwrap();
+    writer.set(&data_keys[0], &fresh).commit_blocking().unwrap();
+
+    stage_gc_batch(&gc, &rows, &targets, &values, now_ms()).unwrap();
+    let error = gc
+        .commit_blocking()
+        .expect_err("GC must not delete a refreshed row");
+    assert_eq!(fdb_error_code(&error), Some(1020), "{error}");
+
+    let check = FDBTransaction::new(&gc_loan).unwrap();
+    assert_eq!(
+        check
+            .get_blocking_value_optional(&data_keys[0], true)
+            .unwrap(),
+        Some(fresh)
+    );
+}
+
+#[test]
+fn expiry_check_reclaims_malformed_rows() {
+    let now = 1_000;
+    assert!(is_expired(&999u64.to_be_bytes(), now));
+    assert!(is_expired(&1_000u64.to_be_bytes(), now));
+    assert!(!is_expired(&1_001u64.to_be_bytes(), now));
+    assert!(is_expired(b"short", now));
+}
+
+#[test]
+fn gc_start_bucket_follows_the_checkpoint() {
+    assert_eq!(gc_start_bucket(None, 1000), 0);
+    assert_eq!(gc_start_bucket(Some(b"bad".to_vec()), 1000), 0);
+    assert_eq!(
+        gc_start_bucket(Some(5_000u64.to_be_bytes().to_vec()), 1000),
+        6_000
+    );
+}
+
+#[cfg(feature = "rt-tokio")]
+#[tokio::test]
+async fn cache_ops_wait_for_a_busy_pool() {
+    let Some(pool) = start_network_and_pool_sized(1) else {
+        panic!("live FoundationDB test requested, but no usable cluster was found");
+    };
+    let cache = BucketTtlCache::new(pool.clone(), "test_busy_pool");
+
+    // The only handle is busy for 100 ms; `set` waits for it instead of failing.
+    let releaser = {
+        let pool = pool.clone();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let loan = pool.try_loan().expect("single pool handle");
+            let _ = held_tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            drop(loan);
+        });
+        held_rx.await.unwrap();
+        handle
+    };
+    cache
+        .set(b"busy", b"v", Duration::from_secs(30))
+        .await
+        .expect("set waits for the busy handle");
+    releaser.join().unwrap();
+
+    // A handle that stays busy past `loan_timeout` fails the operation.
+    let mut short = cache.clone();
+    short.loan_timeout = Duration::from_millis(20);
+    let loan = pool.try_loan().unwrap();
+    let error = short.get(b"busy").await.expect_err("pool stays busy");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    drop(loan);
+
+    assert_eq!(
+        cache.get(b"busy").await.unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+    cache.delete(b"busy").await.unwrap();
+}
+
+#[cfg(feature = "rt-may")]
+#[test]
+fn cache_ops_wait_for_a_busy_pool() {
+    let Some(pool) = start_network_and_pool_sized(1) else {
+        panic!("live FoundationDB test requested, but no usable cluster was found");
+    };
+    let cache = BucketTtlCache::new(pool.clone(), "test_busy_pool_blocking");
+
+    // The only handle is busy for 100 ms; `set` waits for it instead of failing.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let releaser = {
+        let pool = pool.clone();
+        std::thread::spawn(move || {
+            let loan = pool.try_loan().expect("single pool handle");
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(loan);
+        })
+    };
+    held_rx.recv().unwrap();
+    cache
+        .set(b"busy", b"v", Duration::from_secs(30))
+        .expect("set waits for the busy handle");
+    releaser.join().unwrap();
+
+    // A handle that stays busy past `loan_timeout` fails the operation.
+    let mut short = cache.clone();
+    short.loan_timeout = Duration::from_millis(20);
+    let loan = pool.try_loan().unwrap();
+    let error = short.get(b"busy").expect_err("pool stays busy");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    drop(loan);
+
+    assert_eq!(cache.get(b"busy").unwrap().as_deref(), Some(&b"v"[..]));
+    cache.delete(b"busy").unwrap();
 }

@@ -345,3 +345,39 @@ fn zero_datagram_queue_limits_are_rejected() {
     }
     assert!(WTConfig::default().transport_config().is_ok());
 }
+
+#[test]
+fn start_wt_tls_reports_an_address_in_use_and_stops_when_cancelled() {
+    let identity = crate::MtlsIdentity::generate(&[], &[], false).expect("generate mTLS identity");
+    let cert_key = (
+        identity.server_cert_pem.as_bytes(),
+        identity.server_key_pem.as_bytes(),
+    );
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let error = Factory(Arc::new(State::default()))
+        .start_wt_tls(
+            addr,
+            cert_key,
+            WTConfig::default(),
+            CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    drop(taken);
+
+    let shutdown = CancellationToken::new();
+    let cancel = shutdown.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+    });
+    let config = WTConfig {
+        num_of_shards: 2,
+        ..WTConfig::default()
+    };
+    Factory(Arc::new(State::default()))
+        .start_wt_tls(addr, cert_key, config, shutdown)
+        .unwrap();
+    canceller.join().unwrap();
+}

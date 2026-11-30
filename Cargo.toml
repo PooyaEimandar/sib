@@ -94,7 +94,6 @@ once_cell = { version = "1.21.4", optional = true, default-features = false, fea
 pollster = { version = "1.0.1", optional = true }
 rand = { version = "0.10.3", optional = true }
 rcgen = { version = "0.14.10", optional = true }
-rtc = { version = "0.21.1", optional = true, default-features = false }
 rdkafka = { version = "0.39.0", optional = true, features = [
     "cmake-build",
     "ssl",
@@ -117,6 +116,9 @@ sha2 = { version = "0.11.1", optional = true }
 socket2 = { version = "0.6.5", optional = true, default-features = false, features = [
     "all",
 ] }
+str0m = { version = "0.26.0", optional = true, default-features = false, features = [
+    "aws-lc-rs",
+] }
 tracing = { version = "0.1.44", default-features = false, features = [
     "attributes",
     "std",
@@ -138,7 +140,6 @@ tokio-rustls = { version = "0.26.6", optional = true, default-features = false, 
     "tls12",
 ] }
 tokio-util = { version = "0.7.20", optional = true, default-features = false }
-webrtc = { version = "0.21.1", optional = true }
 web-time = { version = "1.1.0", optional = true }
 wgpu = { version = "30.0.1", optional = true }
 winit = { version = "0.30.13", optional = true }
@@ -245,7 +246,8 @@ net-h3-server = [
     "tokio",
 ]
 net-ratelimiter = ["governor", "hmac", "sha2", "base64", "rand", "hex"]
-net-ws-server = ["base64", "sha1"]
+# session.rs (the Session trait) is compiled for this feature too.
+net-ws-server = ["async-trait", "base64", "bytes", "http", "sha1"]
 net-wt-server = [
     "async-trait",
     "bytes",
@@ -288,12 +290,11 @@ stm-webrtc-sender = [
     "net-ws-server",
     "rand",
     "rt-tokio",
-    "rtc",
     "serde_json",
     "serde",
+    "str0m",
     "tokio-util",
     "tokio",
-    "webrtc",
 ]
 
 [dev-dependencies]

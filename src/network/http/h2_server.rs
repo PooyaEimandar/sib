@@ -1,5 +1,4 @@
 use crate::network::http::server::H2Config;
-use tracing::error;
 
 cfg_if::cfg_if! {
     // Glommio runtime (Linux)
@@ -55,6 +54,9 @@ cfg_if::cfg_if! {
             }
         }
 
+        /// Serve one HTTP/2 connection. The handshake must finish within
+        /// `io_timeout`, and a connection without live streams for
+        /// `io_timeout` is shut down. Stream tasks end with the connection.
         pub(crate) async fn serve_h2<S, T>(
             stream: S,
             service: T,
@@ -65,39 +67,74 @@ cfg_if::cfg_if! {
             S: futures_lite::io::AsyncRead + futures_lite::io::AsyncWrite + Unpin + 'static,
             T: crate::network::http::session::HAsyncService + Send + 'static,
         {
-            use crate::network::http::h2_session::H2Session;
+            use crate::network::http::{h2_session::H2Session, session::scope::ConnScope};
+            use futures_lite::future::or;
 
+            let io_timeout = config.io_timeout;
             let builder = make_h2_server_builder(config);
-            let mut conn: h2::server::Connection<IoStream<S>, bytes::Bytes> = builder
-                .handshake(IoStream(stream))
-                .await
-                .map_err(|e| std::io::Error::other(format!("h2 handshake error: {e}")))?;
+            let handshake = glommio::timer::timeout(io_timeout, async {
+                builder
+                    .handshake::<IoStream<S>, bytes::Bytes>(IoStream(stream))
+                    .await
+                    .map_err(|e| {
+                        glommio::GlommioError::IoError(std::io::Error::other(format!(
+                            "h2 handshake error: {e}"
+                        )))
+                    })
+            })
+            .await;
+            let mut conn = handshake.map_err(|e| std::io::Error::other(e.to_string()))?;
 
             let svc = std::rc::Rc::new(service);
+            let max_body = config.max_request_body_bytes;
+            // A stream whose peer keeps the window shut must not count as live forever.
+            let send_timeout = (!config.io_timeout.is_zero()).then_some(config.io_timeout);
+            // Dropped on return: every stream task of this connection then ends.
+            let scope = ConnScope::new();
 
-            while let Some(r) = conn.accept().await {
-                let (request, respond) = match r {
-                    Ok(x) => x,
-                    Err(e) => {
+            loop {
+                // A new stream wins; otherwise expire once idle for io_timeout.
+                let next = or(async { Some(conn.accept().await) }, async {
+                    scope.idle().await;
+                    glommio::timer::Timer::new(io_timeout).await;
+                    None
+                })
+                .await;
+                let Some(next) = next else {
+                    // Idle: GOAWAY, then wait (bounded) for the peer to settle.
+                    conn.graceful_shutdown();
+                    let _ = glommio::timer::timeout(io_timeout, async {
+                        while let Some(r) = conn.accept().await {
+                            if r.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+                    return Ok(());
+                };
+                let (request, respond) = match next {
+                    Some(Ok(x)) => x,
+                    Some(Err(e)) => {
                         if e.is_io() {
                             // connection-level IO error, just stop this conn
                             return Ok(());
                         }
                         break;
                     }
+                    None => break,
                 };
 
                 let service = std::rc::Rc::clone(&svc);
 
-                glommio::spawn_local(async move {
-                    let result = service
-                        .call(&mut H2Session::new(peer_addr, request, respond))
+                glommio::spawn_local(scope.bind(async move {
+                    H2Session::new(peer_addr, request, respond)
+                        .with_max_request_body_bytes(max_body)
+                        .with_send_timeout(send_timeout)
+                        .serve(&*service)
                         .await;
-
-                    if let Err(e) = result {
-                        error!("h2 service error: {e}");
-                    }
-                })
+                }))
                 .detach();
 
                 glommio::yield_if_needed().await;
@@ -109,7 +146,7 @@ cfg_if::cfg_if! {
         pub(crate) async fn serve_h1<S, T>(
             mut stream: S,
             _service: T,
-            _config: &H2Config,
+            config: &H2Config,
             _peer_addr: std::net::IpAddr,
         ) -> std::io::Result<()>
         where
@@ -125,26 +162,37 @@ cfg_if::cfg_if! {
             // `service`, refuse http/1.1 with 501 rather than serve an unauthenticated
             // echo. Clients should negotiate h2 (the default ALPN protocol) instead.
             //
-            // Drain up to the end of headers (bounded) so the peer's write completes,
-            // then close. We do not parse or reflect any request content.
-            let mut buf = vec![0u8; 8192];
-            let mut read = 0usize;
+            // Drain up to the end of headers (bounded in size and in time, so a
+            // silent peer cannot hold the session slot) so the peer's write
+            // completes, then close. We do not parse or reflect any request content.
             const MAX_HEADER_BYTES: usize = 64 * 1024;
-            loop {
-                let n = stream.read(&mut buf[read..]).await?;
-                if n == 0 {
-                    break;
+            let drained = glommio::timer::timeout(config.io_timeout, async {
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0usize;
+                loop {
+                    let n = match stream.read(&mut buf[read..]).await {
+                        Ok(n) => n,
+                        Err(e) => return Err(glommio::GlommioError::IoError(e)),
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    read += n;
+                    if buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    if read >= MAX_HEADER_BYTES {
+                        break;
+                    }
+                    if read == buf.len() {
+                        buf.resize((buf.len() * 2).min(MAX_HEADER_BYTES), 0);
+                    }
                 }
-                read += n;
-                if buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-                if read >= MAX_HEADER_BYTES {
-                    break;
-                }
-                if read == buf.len() {
-                    buf.resize((buf.len() * 2).min(MAX_HEADER_BYTES), 0);
-                }
+                Ok(())
+            })
+            .await;
+            if let Err(e) = drained {
+                return Err(std::io::Error::other(format!("h1 fallback read: {e}")));
             }
 
             let response =
@@ -156,6 +204,7 @@ cfg_if::cfg_if! {
         }
     }
     else if #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))] {
+        use tracing::error;
 
         pub(crate) async fn serve_h1<S, T>(
             stream: S,
@@ -259,11 +308,17 @@ cfg_if::cfg_if! {
                     if content_length != 0 { return Err(std::io::Error::other("WebSocket upgrade cannot carry a request body")); }
                     Bytes::new()
                 } else {
-                    if content_length > config.max_frame_size as usize {
-                        return Err(std::io::Error::other("content-length exceeds max frame size"));
+                    if content_length > config.max_request_body_bytes {
+                        // The unread body cannot be skipped safely, so close after the 413.
+                        use tokio::io::AsyncWriteExt;
+                        stream.write_all(crate::network::http::session::H1_413_RESPONSE).await?;
+                        stream.flush().await?;
+                        linger_close(&mut stream).await;
+                        return Ok(());
                     }
 
-                    let mut body: Vec<u8> = Vec::with_capacity(content_length);
+                    // Grow with the bytes that arrive, not the declared length.
+                    let mut body: Vec<u8> = Vec::with_capacity(content_length.min(64 * 1024));
                     let buffered_body_len = (buf.len() - header_len).min(content_length);
                     body.extend_from_slice(&buf[header_len..header_len + buffered_body_len]);
 
@@ -289,8 +344,14 @@ cfg_if::cfg_if! {
                     Bytes::from(body)
                 };
 
+                // An upgraded WebSocket may wait between messages without limit;
+                // a stalled frame is still bounded (with_ws_frame_timeout).
+                if is_ws {
+                    stream.exempt_idle_reads();
+                }
+
                 // create session with is_ws
-                let mut session = H1SessionAsync::new(
+                let session = H1SessionAsync::new(
                     peer_addr,
                     &mut stream,
                     (method,version),
@@ -299,6 +360,11 @@ cfg_if::cfg_if! {
                     keep_alive,
                     is_ws
                 );
+                #[cfg(feature = "net-ws-server")]
+                let session = session.with_ws_frame_timeout(
+                    (!config.io_timeout.is_zero()).then_some(config.io_timeout),
+                );
+                let mut session = session;
 
                 #[cfg(feature = "net-ws-server")]
                 if is_ws && buf.len() > header_len {
@@ -356,9 +422,39 @@ cfg_if::cfg_if! {
                 }
 
                 if !session.keep_alive() {
+                    // A close-delimited body needs the close (and TLS close_notify) to end.
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stream.shutdown().await;
                     return Ok(());
                 }
             }
+        }
+
+        /// Close after a response while request bytes may still be arriving.
+        /// Closing with unread input makes the kernel send a reset, which can
+        /// discard the response before the client reads it. So shut down the
+        /// write side, then read and drop input until the client closes, for at
+        /// most a second and 256 KiB.
+        async fn linger_close<S>(stream: &mut S)
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            if stream.shutdown().await.is_err() {
+                return;
+            }
+            let drain = async {
+                let mut buf = vec![0u8; 16 * 1024];
+                let mut drained = 0usize;
+                while drained < 256 * 1024 {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => drained += n,
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drain).await;
         }
 
         pub(crate) async fn serve_h2<S, T>(
@@ -372,12 +468,16 @@ cfg_if::cfg_if! {
             S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
             T: crate::network::http::session::HAsyncService + 'static,
         {
-            use crate::network::http::h2_session::H2Session;
+            use crate::network::http::{h2_session::H2Session, session::scope::ConnScope};
 
             // make h2 server builder
             let builder = make_h2_server_builder(config);
 
-            let stream = IdleIo::new(stream, config.io_timeout);
+            // Dropped on return: every stream task of this connection then ends.
+            let scope = ConnScope::new();
+            // A connection with live streams is not idle, however long its
+            // handlers take; one without any expires after io_timeout.
+            let stream = IdleIo::new(stream, config.io_timeout).idle_only_without(scope.probe());
             // Handshake H2 connection
             let mut conn = tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
@@ -386,9 +486,10 @@ cfg_if::cfg_if! {
             .map_err(|e| std::io::Error::other(format!("h2 handshake error: {e}")))?;
 
             let svc = std::rc::Rc::new(service);
+            let max_body = config.max_request_body_bytes;
+            // A stream whose peer keeps the window shut must not count as live forever.
+            let send_timeout = (!config.io_timeout.is_zero()).then_some(config.io_timeout);
 
-            // Own stream tasks for this connection; dropping the connection cancels them.
-            let mut tasks = tokio::task::JoinSet::new();
             // Serve multiplexed requests
             loop {
                 if shutdown.is_cancelled() {
@@ -396,7 +497,6 @@ cfg_if::cfg_if! {
                 }
                 let next = tokio::select! {
                     _ = shutdown.cancelled() => return Ok(()),
-                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
                     r = conn.accept() => r
                 };
 
@@ -405,15 +505,13 @@ cfg_if::cfg_if! {
                         let service = std::rc::Rc::clone(&svc);
 
                         // Each H2 stream runs on the same LocalSet thread
-                        tasks.spawn_local(async move {
-                            let result = service
-                                .call(&mut H2Session::new(peer_addr, request, respond))
+                        tokio::task::spawn_local(scope.bind(async move {
+                            H2Session::new(peer_addr, request, respond)
+                                .with_max_request_body_bytes(max_body)
+                                .with_send_timeout(send_timeout)
+                                .serve(&*service)
                                 .await;
-
-                            if let Err(e) = result {
-                                error!("h2 service error: {e}");
-                            }
-                        });
+                        }));
                     }
                     Some(Err(e)) => {
                         error!("accept stream error from {peer_addr}: {e}");
@@ -429,6 +527,8 @@ cfg_if::cfg_if! {
 
 fn make_h2_server_builder(config: &H2Config) -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
+    // RFC 8441 extended CONNECT. The built-in WebSocket API does not serve it
+    // over HTTP/2 (see H2Config::enable_connect_protocol).
     if config.enable_connect_protocol {
         builder.enable_connect_protocol();
     }
@@ -471,11 +571,20 @@ fn parse_content_length(headers: &http::HeaderMap) -> std::io::Result<usize> {
 }
 
 // Time out a stalled transport, not a long transfer that keeps making progress.
+// A write that cannot progress for `idle` always fails. A read that waits that
+// long fails only while the connection is idle: never for an upgraded
+// WebSocket, and not while an HTTP/2 connection has live streams.
 #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))]
 struct IdleIo<S> {
     inner: S,
     idle: std::time::Duration,
     deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    // reads may wait without limit
+    reads_exempt: bool,
+    // reads may wait without limit while this connection has live streams
+    streams: Option<crate::network::http::session::scope::ScopeProbe>,
+    // a write is waiting; its stall clock must not be reset by reads
+    write_pending: bool,
 }
 #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))]
 impl<S> IdleIo<S> {
@@ -484,7 +593,22 @@ impl<S> IdleIo<S> {
             inner,
             idle,
             deadline: Box::pin(tokio::time::sleep(idle)),
+            reads_exempt: false,
+            streams: None,
+            write_pending: false,
         }
+    }
+    /// Reads time out only while `streams` has no live stream.
+    fn idle_only_without(
+        mut self,
+        streams: crate::network::http::session::scope::ScopeProbe,
+    ) -> Self {
+        self.streams = Some(streams);
+        self
+    }
+    /// Reads never time out from now on (an upgraded WebSocket).
+    fn exempt_idle_reads(&mut self) {
+        self.reads_exempt = true;
     }
     fn progress(&mut self) {
         self.deadline
@@ -505,6 +629,20 @@ impl<S> IdleIo<S> {
             std::task::Poll::Pending
         }
     }
+    /// A write is pending: start its stall clock if it was not already running.
+    fn write_stalled<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        if !self.write_pending {
+            self.write_pending = true;
+            self.progress();
+        }
+        self.stalled(cx)
+    }
+    fn wrote(&mut self) {
+        self.write_pending = false;
+    }
 }
 #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))]
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for IdleIo<S> {
@@ -521,7 +659,22 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for IdleIo<S> {
                 }
                 std::task::Poll::Ready(result)
             }
-            std::task::Poll::Pending => self.stalled(cx),
+            std::task::Poll::Pending => {
+                let busy = self.reads_exempt
+                    || self
+                        .streams
+                        .as_ref()
+                        .is_some_and(|streams| streams.busy(cx));
+                if !busy {
+                    return self.stalled(cx);
+                }
+                // Waiting is fine; keep the idle clock fresh for when it ends,
+                // unless it is timing a stalled write.
+                if !self.write_pending {
+                    self.progress();
+                }
+                std::task::Poll::Pending
+            }
         }
     }
 }
@@ -534,12 +687,13 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
             std::task::Poll::Ready(result) => {
+                self.wrote();
                 if matches!(result, Ok(n) if n > 0) {
                     self.progress();
                 }
                 std::task::Poll::Ready(result)
             }
-            std::task::Poll::Pending => self.stalled(cx),
+            std::task::Poll::Pending => self.write_stalled(cx),
         }
     }
     fn poll_flush(
@@ -547,8 +701,11 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
-            std::task::Poll::Ready(r) => std::task::Poll::Ready(r),
-            std::task::Poll::Pending => self.stalled(cx),
+            std::task::Poll::Ready(r) => {
+                self.wrote();
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => self.write_stalled(cx),
         }
     }
     fn poll_shutdown(
@@ -556,8 +713,11 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) {
-            std::task::Poll::Ready(r) => std::task::Poll::Ready(r),
-            std::task::Poll::Pending => self.stalled(cx),
+            std::task::Poll::Ready(r) => {
+                self.wrote();
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => self.write_stalled(cx),
         }
     }
 }

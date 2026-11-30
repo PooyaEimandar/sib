@@ -174,7 +174,8 @@
                     </div>
                     <div>
                         <label>FPS</label>
-                        <input id="fps" type="number" min="5" step="1" value="60" />
+                        <!-- The server caps fps at its capture rate (60 by default). -->
+                        <input id="fps" type="number" min="5" max="60" step="1" value="60" />
                     </div>
                     <div>
                         <label>Bitrate (kbps)</label>
@@ -333,7 +334,8 @@
                                     if (typeof s.jitter === "number") jitter = s.jitter * 1000.0;
                                     if (typeof s.packetsLost === "number" && typeof s.packetsReceived === "number") {
                                         const total = s.packetsLost + s.packetsReceived;
-                                        if (total > 0) loss = (s.packetsLost / total) * 100.0;
+                                        // a fraction, as the server expects (0.02 = 2%)
+                                        if (total > 0) loss = s.packetsLost / total;
                                     }
                                     if (s.kind === "video") {
                                         if (typeof s.framesPerSecond === "number") fps = s.framesPerSecond;
@@ -349,7 +351,7 @@
                                 }
                             });
 
-                            elStats.textContent = `stats: rtt=${rtt?.toFixed?.(1) ?? "-"}ms jitter=${jitter?.toFixed?.(1) ?? "-"}ms loss=${loss?.toFixed?.(2) ?? "-"}% fps=${fps?.toFixed?.(1) ?? "-"}`;
+                            elStats.textContent = `stats: rtt=${rtt?.toFixed?.(1) ?? "-"}ms jitter=${jitter?.toFixed?.(1) ?? "-"}ms loss=${loss === null ? "-" : (loss * 100.0).toFixed(2)}% fps=${fps?.toFixed?.(1) ?? "-"}`;
 
                             send({
                                 type: "ClientStats", data: {

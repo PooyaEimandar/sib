@@ -9,6 +9,10 @@ use std::{
     io::Read,
     ops::Range,
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::SystemTime,
 };
 use tracing::error;
@@ -24,7 +28,7 @@ macro_rules! get_error_headers {
     }};
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EncodingType {
     None,
     NotAcceptable,
@@ -53,10 +57,10 @@ impl EncodingType {
     }
 }
 
-// Metadata is only a cache key, never the HTTP validator. On Unix include
-// inode identity and change time so restoring mtime cannot hide a rewrite.
-// Other platforms rehash until an equally reliable change key is available.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Metadata identifies a file version for the caches. On Unix it includes inode
+// identity and change time, so restoring mtime cannot hide a rewrite. Other
+// platforms compare size and modification time only.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileStamp {
     size: u64,
     modified: SystemTime,
@@ -79,17 +83,44 @@ impl FileStamp {
             changed: (meta.ctime(), meta.ctime_nsec()),
         })
     }
+}
 
-    fn can_reuse(&self, other: &Self) -> bool {
-        cfg!(unix) && self == other
+fn file_changed(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{} changed after its ETag was computed",
+        path.display()
+    ))
+}
+
+// Fail unless an opened file is still the version its ETag describes.
+fn ensure_unchanged(meta: &Metadata, expected: &FileStamp, path: &Path) -> std::io::Result<()> {
+    if FileStamp::from_metadata(meta)? == *expected {
+        Ok(())
+    } else {
+        Err(file_changed(path))
     }
 }
 
 #[derive(Clone)]
 struct FileVersion {
-    path: PathBuf,
+    // Canonical, so every spelling of a path shares one validator.
+    path: Arc<Path>,
     stamp: FileStamp,
     etag: String,
+}
+
+impl FileVersion {
+    fn same(&self, other: &Self) -> bool {
+        self.path == other.path && self.stamp == other.stamp && self.etag == other.etag
+    }
+}
+
+fn same_version(a: &Option<FileVersion>, b: &Option<FileVersion>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -102,7 +133,641 @@ pub struct FileInfo {
     zstd_info: Option<FileVersion>,
 }
 
-pub type FileCache = DashMap<String, FileInfo>;
+/// Validators and on-the-fly compressed responses of served files.
+///
+/// Cloning is cheap and shares the cache. Every part is bounded: paths and
+/// validators by count, compressed bodies by total bytes. Many paths, or many
+/// spellings of one path (case variants, symlinks), cannot grow it without
+/// limit, and spellings of one file share its hash.
+///
+/// An ETag hashes the bytes of the representation it describes. A file larger
+/// than [`FileCache::with_max_hashed_file_size`] (8 MiB by default) gets an
+/// ETag from its size and modification time instead, so a HEAD or range request
+/// never reads a whole large file; publish such files with a new modification
+/// time. A hash is reused while the file's size and modification time (and on
+/// Unix its inode and change time) stay the same. Elsewhere, such as on
+/// Windows, a replacement of the same size that keeps the old modification
+/// time therefore keeps the old ETag. Publish assets atomically with a new
+/// modification time, and keep them unchanged while they are served.
+#[derive(Clone)]
+pub struct FileCache {
+    inner: Arc<CacheInner>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CacheLimits {
+    max_entries: usize,
+    max_compressed_bytes: usize,
+    max_hashed_file_size: u64,
+    max_concurrent_compressions: usize,
+}
+
+struct CacheInner {
+    limits: CacheLimits,
+    // By requested path: a hit costs one stat per representation.
+    infos: DashMap<PathBuf, Arc<FileInfo>>,
+    // Validators by canonical path, shared by every spelling of the path.
+    versions: DashMap<Arc<Path>, (FileStamp, String)>,
+    compressed: DashMap<CompressedKey, CompressedEntry>,
+    compressed_bytes: AtomicUsize,
+    next_seq: AtomicU64,
+    compressing: Arc<AtomicUsize>,
+    #[cfg(test)]
+    hashes: AtomicUsize,
+    #[cfg(test)]
+    compressions: AtomicUsize,
+}
+
+// A compressed response is valid for one version of its source file and one
+// set of encoder settings.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CompressedKey {
+    path: Arc<Path>,
+    stamp: FileStamp,
+    encoding: EncodingType,
+}
+
+struct CompressedEntry {
+    etag: String,
+    len: usize,
+    // Dropped first under the byte limit; the validator stays useful without it.
+    body: Option<Bytes>,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct Compressed {
+    etag: String,
+    len: usize,
+    body: Option<Bytes>,
+}
+
+struct CompressionPermit(Arc<AtomicUsize>);
+
+impl Drop for CompressionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Default for FileCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileCache {
+    pub const DEFAULT_MAX_ENTRIES: usize = 4096;
+    pub const DEFAULT_MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+    pub const DEFAULT_MAX_HASHED_FILE_SIZE: u64 = 8 * 1024 * 1024;
+
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// An empty cache with room for `capacity` paths before it grows.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self::from_limits(
+            CacheLimits {
+                max_entries: Self::DEFAULT_MAX_ENTRIES,
+                max_compressed_bytes: Self::DEFAULT_MAX_COMPRESSED_BYTES,
+                max_hashed_file_size: Self::DEFAULT_MAX_HASHED_FILE_SIZE,
+                max_concurrent_compressions: std::thread::available_parallelism()
+                    .map_or(1, |n| n.get()),
+            },
+            capacity,
+        )
+    }
+
+    fn from_limits(limits: CacheLimits, capacity: usize) -> Self {
+        let capacity = capacity.min(limits.max_entries);
+        Self {
+            inner: Arc::new(CacheInner {
+                limits,
+                infos: DashMap::with_capacity(capacity),
+                versions: DashMap::with_capacity(capacity),
+                compressed: DashMap::new(),
+                compressed_bytes: AtomicUsize::new(0),
+                next_seq: AtomicU64::new(0),
+                compressing: Arc::new(AtomicUsize::new(0)),
+                #[cfg(test)]
+                hashes: AtomicUsize::new(0),
+                #[cfg(test)]
+                compressions: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    // The limit methods build a new, empty cache: call them before sharing it.
+    fn with_limit(self, set: impl FnOnce(&mut CacheLimits)) -> Self {
+        let mut limits = self.inner.limits;
+        set(&mut limits);
+        Self::from_limits(limits, self.inner.infos.capacity())
+    }
+
+    /// Keep at most `max` paths, `max` validators and `max` compressed
+    /// responses (default 4096 each).
+    pub fn with_max_entries(self, max: usize) -> Self {
+        self.with_limit(|limits| limits.max_entries = max.max(1))
+    }
+
+    /// Keep at most `max` bytes of compressed responses (default 32 MiB). A
+    /// dropped body keeps its ETag and length, so HEAD and revalidation requests
+    /// still need no compression.
+    pub fn with_max_compressed_bytes(self, max: usize) -> Self {
+        self.with_limit(|limits| limits.max_compressed_bytes = max)
+    }
+
+    /// Hash files up to `max` bytes for their ETag (default 8 MiB). Larger files
+    /// get an ETag from their size and modification time.
+    pub fn with_max_hashed_file_size(self, max: u64) -> Self {
+        self.with_limit(|limits| limits.max_hashed_file_size = max)
+    }
+
+    /// Compress at most `max` files on the fly at once (default: the available
+    /// parallelism). Meanwhile other requests get the uncompressed file.
+    pub fn with_max_concurrent_compressions(self, max: usize) -> Self {
+        self.with_limit(|limits| limits.max_concurrent_compressions = max.max(1))
+    }
+
+    /// The number of cached paths.
+    pub fn len(&self) -> usize {
+        self.inner.infos.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.infos.is_empty()
+    }
+
+    pub fn clear(&self) {
+        self.inner.infos.clear();
+        self.inner.versions.clear();
+        self.inner.compressed.clear();
+        self.inner.compressed_bytes.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl FileCache {
+    fn hash_count(&self) -> usize {
+        self.inner.hashes.load(Ordering::Relaxed)
+    }
+
+    fn compression_count(&self) -> usize {
+        self.inner.compressions.load(Ordering::Relaxed)
+    }
+}
+
+/// Create a file cache with the default limits and room for `capacity` paths.
+/// See [`FileCache`].
+pub fn load_file_cache(capacity: usize) -> FileCache {
+    FileCache::with_capacity(capacity)
+}
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &DashMap<K, V>, key: K, value: V, max: usize) {
+    if map.len() >= max && !map.contains_key(&key) {
+        // Drop about half the entries: amortized constant work per insert,
+        // and no shard or path is favoured.
+        let mut keep = true;
+        map.retain(|_, _| {
+            keep = !keep;
+            keep
+        });
+    }
+    map.insert(key, value);
+}
+
+enum Lookup {
+    Found(Arc<FileInfo>),
+    Missing(std::io::Error),
+    Invalid(std::io::Error),
+}
+
+impl CacheInner {
+    fn lookup(&self, path: &Path) -> Lookup {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => return Lookup::Missing(e),
+        };
+        // Clone before inserting: retaining a DashMap read guard here can deadlock.
+        let previous = self.infos.get(path).map(|entry| Arc::clone(entry.value()));
+        match self.file_info(path, meta, previous.as_ref()) {
+            Ok(info) => {
+                if !previous.is_some_and(|previous| Arc::ptr_eq(&previous, &info)) {
+                    insert_bounded(
+                        &self.infos,
+                        path.to_owned(),
+                        Arc::clone(&info),
+                        self.limits.max_entries,
+                    );
+                }
+                Lookup::Found(info)
+            }
+            Err(e) => Lookup::Invalid(e),
+        }
+    }
+
+    fn file_info(
+        &self,
+        path: &Path,
+        meta: Metadata,
+        previous: Option<&Arc<FileInfo>>,
+    ) -> std::io::Result<Arc<FileInfo>> {
+        let old = previous.map(Arc::as_ref);
+        let original = self.version(path, meta, old.map(|info| &info.original))?;
+        let (mut gz_info, mut br_info, mut zstd_info) = (None, None, None);
+        // Sidecars have independent lifetimes: probe them even when the source did
+        // not change, and hash their own bytes rather than decorating the source tag.
+        if let (Some(parent), Some(name)) =
+            (path.parent(), path.file_name().and_then(|f| f.to_str()))
+        {
+            gz_info = self.sidecar(
+                parent.join("gz").join(format!("{name}.gz")),
+                old.and_then(|info| info.gz_info.as_ref()),
+            )?;
+            br_info = self.sidecar(
+                parent.join("br").join(format!("{name}.br")),
+                old.and_then(|info| info.br_info.as_ref()),
+            )?;
+            zstd_info = self.sidecar(
+                parent.join("zstd").join(format!("{name}.zstd")),
+                old.and_then(|info| info.zstd_info.as_ref()),
+            )?;
+        }
+        if let Some(previous) = previous
+            && previous.original.same(&original)
+            && same_version(&previous.gz_info, &gz_info)
+            && same_version(&previous.br_info, &br_info)
+            && same_version(&previous.zstd_info, &zstd_info)
+        {
+            return Ok(Arc::clone(previous));
+        }
+        let last_modified_str = httpdate::HttpDate::from(original.stamp.modified).to_string();
+        Ok(Arc::new(FileInfo {
+            original,
+            mime_type: mime_for_path(path).to_string(),
+            last_modified_str,
+            gz_info,
+            br_info,
+            zstd_info,
+        }))
+    }
+
+    fn sidecar(
+        &self,
+        path: PathBuf,
+        previous: Option<&FileVersion>,
+    ) -> std::io::Result<Option<FileVersion>> {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => self.version(&path, meta, previous).map(Some),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn version(
+        &self,
+        path: &Path,
+        meta: Metadata,
+        previous: Option<&FileVersion>,
+    ) -> std::io::Result<FileVersion> {
+        if !meta.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        let stamp = FileStamp::from_metadata(&meta)?;
+        if let Some(previous) = previous
+            && previous.stamp == stamp
+        {
+            return Ok(previous.clone());
+        }
+        // Find the validator by the file itself: case variants and symlinks of
+        // one file share it instead of hashing the file again.
+        let canonical = cache_path(path)?;
+        let known = self
+            .versions
+            .get(&canonical)
+            .map(|entry| entry.value().clone());
+        if let Some((known_stamp, etag)) = known
+            && known_stamp == stamp
+        {
+            return Ok(FileVersion {
+                path: canonical,
+                stamp,
+                etag,
+            });
+        }
+        let version = if stamp.size > self.limits.max_hashed_file_size {
+            FileVersion {
+                path: canonical,
+                etag: metadata_etag(&stamp),
+                stamp,
+            }
+        } else {
+            #[cfg(test)]
+            self.hashes.fetch_add(1, Ordering::Relaxed);
+            hash_file(canonical)?
+        };
+        insert_bounded(
+            &self.versions,
+            Arc::clone(&version.path),
+            (version.stamp.clone(), version.etag.clone()),
+            self.limits.max_entries,
+        );
+        Ok(version)
+    }
+
+    fn compressed(&self, key: &CompressedKey) -> Option<Compressed> {
+        self.compressed.get(key).map(|entry| Compressed {
+            etag: entry.etag.clone(),
+            len: entry.len,
+            body: entry.body.clone(),
+        })
+    }
+
+    fn store_compressed(&self, key: CompressedKey, etag: String, body: Bytes) -> Compressed {
+        let len = body.len();
+        let result = Compressed {
+            etag: etag.clone(),
+            len,
+            body: Some(body.clone()),
+        };
+        // A body over the whole budget is not kept, but its validator is.
+        let kept = (len <= self.limits.max_compressed_bytes).then_some(body);
+        if kept.is_some() {
+            // Count before inserting: an eviction never subtracts bytes not yet added.
+            self.compressed_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+        if self.compressed.len() >= self.limits.max_entries && !self.compressed.contains_key(&key) {
+            let mut keep = true;
+            self.compressed.retain(|_, entry| {
+                keep = !keep;
+                if !keep && let Some(body) = &entry.body {
+                    self.release_bytes(body.len());
+                }
+                keep
+            });
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let entry = CompressedEntry {
+            etag,
+            len,
+            body: kept,
+            seq,
+        };
+        if let Some(old) = self.compressed.insert(key, entry)
+            && let Some(body) = old.body
+        {
+            self.release_bytes(body.len());
+        }
+        self.trim_compressed();
+        result
+    }
+
+    fn release_bytes(&self, len: usize) {
+        let _ = self
+            .compressed_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used.saturating_sub(len))
+            });
+    }
+
+    // Drop the oldest bodies until three quarters of the byte budget is used.
+    fn trim_compressed(&self) {
+        let budget = self.limits.max_compressed_bytes;
+        let used = self.compressed_bytes.load(Ordering::Relaxed);
+        if used <= budget {
+            return;
+        }
+        let mut bodies: Vec<(u64, usize)> = self
+            .compressed
+            .iter()
+            .filter_map(|entry| entry.body.as_ref().map(|body| (entry.seq, body.len())))
+            .collect();
+        bodies.sort_unstable();
+        let mut excess = used.saturating_sub(budget - budget / 4);
+        let mut cutoff = None;
+        for (seq, len) in bodies {
+            if excess == 0 {
+                break;
+            }
+            excess = excess.saturating_sub(len);
+            cutoff = Some(seq);
+        }
+        let Some(cutoff) = cutoff else {
+            return;
+        };
+        for mut entry in self.compressed.iter_mut() {
+            if entry.seq <= cutoff
+                && let Some(body) = entry.body.take()
+            {
+                self.release_bytes(body.len());
+            }
+        }
+    }
+
+    fn compression_permit(&self) -> Option<CompressionPermit> {
+        let max = self.limits.max_concurrent_compressions;
+        self.compressing
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(CompressionPermit(Arc::clone(&self.compressing)))
+    }
+}
+
+// The path that keys a file's validators and is opened to serve it: canonical,
+// so every spelling of one file shares them. Some Windows drives (RAM disks,
+// some network and virtual drives) cannot be canonicalized; key those by the
+// absolute path instead of failing every request.
+fn cache_path(path: &Path) -> std::io::Result<Arc<Path>> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical.into()),
+        Err(_) => Ok(std::path::absolute(path)?.into()),
+    }
+}
+
+// Hash through a bounded buffer, not an allocation the size of the file.
+// Retry if a publisher changes or replaces the file while it is being hashed.
+fn hash_file(path: Arc<Path>) -> std::io::Result<FileVersion> {
+    for _ in 0..3 {
+        let mut file = std::fs::File::open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        let before = FileStamp::from_metadata(&meta)?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let count = match file.read(&mut buffer) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+            size += count as u64;
+        }
+        let after = FileStamp::from_metadata(&file.metadata()?)?;
+        let current = FileStamp::from_metadata(&std::fs::metadata(&path)?)?;
+        if before == after && after == current && size == after.size {
+            return Ok(FileVersion {
+                path,
+                stamp: after,
+                etag: digest_etag(&digest.finalize()),
+            });
+        }
+    }
+    Err(std::io::Error::other(
+        "file changed while generating its ETag",
+    ))
+}
+
+// The validator of a file too large to hash on the request path: its size and
+// modification time, as nginx uses. Unlike an inode, both survive copying a
+// deployment to several servers.
+fn metadata_etag(stamp: &FileStamp) -> String {
+    let (sign, age) = match stamp.modified.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(age) => ("", age),
+        Err(before) => ("-", before.duration()),
+    };
+    format!(
+        "\"meta-{:x}-{sign}{:x}.{:x}\"",
+        stamp.size,
+        age.as_secs(),
+        age.subsec_nanos()
+    )
+}
+
+fn dynamic_key(info: &FileInfo, encoding: &EncodingType) -> Option<CompressedKey> {
+    let compressed = matches!(
+        encoding,
+        EncodingType::Gzip { .. } | EncodingType::Br { .. } | EncodingType::Zstd { .. }
+    );
+    (compressed && selected_file_version(info, encoding).is_none()).then(|| CompressedKey {
+        path: Arc::clone(&info.original.path),
+        stamp: info.original.stamp.clone(),
+        encoding: encoding.clone(),
+    })
+}
+
+// Read and compress the source version, then cache the result. The permit
+// bounds how many compressions run at once.
+fn compress_into(
+    cache: &CacheInner,
+    source: &FileVersion,
+    key: CompressedKey,
+    _permit: CompressionPermit,
+) -> std::io::Result<Compressed> {
+    #[cfg(test)]
+    cache.compressions.fetch_add(1, Ordering::Relaxed);
+    let (body, etag) = compress_file(source, &key.encoding)?;
+    Ok(cache.store_compressed(key, etag, body))
+}
+
+fn compress_file(
+    source: &FileVersion,
+    encoding: &EncodingType,
+) -> std::io::Result<(Bytes, String)> {
+    // Compress the bytes the source metadata describes. The size thresholds
+    // bound this allocation. Hash the exact encoded bytes, so compression
+    // settings and encoder upgrades cannot reuse a stale tag.
+    let mut file = std::fs::File::open(&source.path)?;
+    ensure_unchanged(&file.metadata()?, &source.stamp, &source.path)?;
+    let size = usize::try_from(source.stamp.size).map_err(std::io::Error::other)?;
+    let mut input = Vec::with_capacity(size);
+    file.by_ref()
+        .take(source.stamp.size.saturating_add(1))
+        .read_to_end(&mut input)?;
+    if input.len() != size {
+        return Err(file_changed(&source.path));
+    }
+    ensure_unchanged(&file.metadata()?, &source.stamp, &source.path)?;
+    let bytes = match encoding {
+        EncodingType::Gzip { level } => encode_gzip(&input, *level)?,
+        EncodingType::Br {
+            buffer_size,
+            quality,
+            lgwindow,
+        } => encode_brotli(&input, *buffer_size, *quality, *lgwindow)?,
+        EncodingType::Zstd { level } => encode_zstd(&input, *level)?,
+        _ => {
+            return Err(std::io::Error::other(
+                "expected a compressed representation",
+            ));
+        }
+    };
+    let tag = rep_etag(
+        &digest_etag(&Sha256::digest(&bytes)),
+        Some(encoding.as_str()),
+    );
+    Ok((bytes, tag))
+}
+
+enum Compression {
+    Done(Compressed),
+    // Every compression slot is busy.
+    Busy,
+    Failed(std::io::Error),
+}
+
+#[cfg(feature = "net-h1-server")]
+fn compress_now(cache: &FileCache, info: &FileInfo, key: CompressedKey) -> Compression {
+    let Some(permit) = cache.inner.compression_permit() else {
+        return Compression::Busy;
+    };
+    match compress_into(&cache.inner, &info.original, key, permit) {
+        Ok(compressed) => Compression::Done(compressed),
+        Err(e) => Compression::Failed(e),
+    }
+}
+
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn compress_async(cache: &FileCache, info: &FileInfo, key: CompressedKey) -> Compression {
+    let Some(permit) = cache.inner.compression_permit() else {
+        return Compression::Busy;
+    };
+    #[cfg(feature = "rt-tokio")]
+    let result = {
+        let (inner, source) = (Arc::clone(&cache.inner), info.original.clone());
+        match tokio::task::spawn_blocking(move || compress_into(&inner, &source, key, permit)).await
+        {
+            Ok(result) => result,
+            Err(e) => Err(std::io::Error::other(e)),
+        }
+    };
+    #[cfg(not(feature = "rt-tokio"))]
+    let result = compress_into(&cache.inner, &info.original, key, permit);
+    match result {
+        Ok(compressed) => Compression::Done(compressed),
+        Err(e) => Compression::Failed(e),
+    }
+}
+
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn lookup_async(path: &Path, cache: &FileCache) -> Lookup {
+    // Stat, canonicalize and maybe hash: all blocking file system work.
+    #[cfg(feature = "rt-tokio")]
+    {
+        let (inner, path) = (Arc::clone(&cache.inner), path.to_owned());
+        match tokio::task::spawn_blocking(move || inner.lookup(&path)).await {
+            Ok(lookup) => lookup,
+            Err(e) => Lookup::Invalid(std::io::Error::other(e)),
+        }
+    }
+    #[cfg(not(feature = "rt-tokio"))]
+    cache.inner.lookup(path)
+}
 
 fn file_vary_header(allow_ranges: bool) -> HeaderValue {
     // A cache must not satisfy an identity range from a stored compressed response.
@@ -113,859 +778,539 @@ fn file_vary_header(allow_ranges: bool) -> HeaderValue {
     })
 }
 
-fn serve_fn<S: Session>(
-    session: &mut S,
-    file_info: FileInfo,
-    encoding_order: &[EncodingType],
-    min_max_compress_thresholds: (u64, u64),
-    content_disposition_allow_ranges: (&str, bool),
-    file_tuple: &mut Option<(StatusCode, PathBuf, u64, u64)>,
-    close_connection_on_failed_and_disable_content_length: (bool, bool),
-) -> std::io::Result<()> {
-    let (min_bytes_on_the_fly_size, max_bytes_on_the_fly_size) = min_max_compress_thresholds;
+#[derive(Clone, Copy)]
+struct ServeOptions<'a> {
+    encoding_order: &'a [EncodingType],
+    // Smallest and largest file to compress on the fly.
+    compress_sizes: (u64, u64),
+    content_disposition: &'a str,
+    allow_ranges: bool,
+    close_on_error: bool,
+    disable_content_length: bool,
+}
 
-    let (content_disposition, allow_ranges) = content_disposition_allow_ranges;
-    let (close_connection_on_failed, disable_content_length) =
-        close_connection_on_failed_and_disable_content_length;
+// A whole response that needs no bytes from the file.
+struct Prepared {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
 
-    let range_header = if allow_ranges && session.req_method() == http::Method::GET {
-        session.req_header(&header::RANGE)
-    } else {
-        None
-    };
-    let range_requested = range_header.is_some();
-    // Asset offsets refer to the original file. Disable sidecars as well as
-    // on-the-fly compression, but still reject an explicit identity exclusion.
-    let encoding_order: &[EncodingType] = if range_requested {
-        &[EncodingType::None]
-    } else {
-        encoding_order
-    };
+// A response whose body is `start..end` of `version`. Nothing is staged on the
+// session yet: the caller opens the file first, so a failure there still gets a
+// clean error response.
+struct FilePlan {
+    status: StatusCode,
+    headers: HeaderMap,
+    version: FileVersion,
+    start: u64,
+    end: u64,
+}
 
-    let encoding = match session.req_header(&header::ACCEPT_ENCODING) {
-        Some(val) => {
-            let mime_type: Mime = file_info
+enum Plan {
+    Respond(Prepared),
+    File(FilePlan),
+    // The response needs a compressed body whose validator alone was cached.
+    NeedBody,
+}
+
+struct Selection {
+    encoding: EncodingType,
+    range: Option<HeaderValue>,
+}
+
+fn error_response(status: StatusCode, opts: &ServeOptions<'_>) -> Prepared {
+    let mut headers = get_error_headers!(opts.close_on_error);
+    headers.insert(header::VARY, file_vary_header(opts.allow_ranges));
+    Prepared {
+        status,
+        headers,
+        body: Bytes::new(),
+    }
+}
+
+// Every compression slot is busy. Send the identity representation instead,
+// unless the client refuses it or an If-Match condition may name the
+// compressed one: then ask it to retry rather than answer 406 or 412 for a
+// representation it did not select.
+fn busy_response<S: Session>(
+    session: &S,
+    info: &FileInfo,
+    opts: &ServeOptions<'_>,
+) -> Option<Prepared> {
+    let identity_acceptable = session
+        .req_header(&header::ACCEPT_ENCODING)
+        .is_none_or(|accept| {
+            let mime_type: Mime = info
                 .mime_type
                 .parse()
                 .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-            choose_encoding(&val, &mime_type, encoding_order)
-        }
-        _ => EncodingType::None,
-    };
-
-    let can_compress = file_info.original.stamp.size >= min_bytes_on_the_fly_size
-        && file_info.original.stamp.size <= max_bytes_on_the_fly_size
-        && !range_requested;
-    let encoding = available_file_encoding(&file_info, encoding, can_compress);
-
-    let mut rsp_headers = http::HeaderMap::new();
-    rsp_headers.insert(header::VARY, file_vary_header(allow_ranges));
-    let applied_encoding = match encoding {
-        EncodingType::None | EncodingType::NotAcceptable => None,
-        _ => Some(encoding.as_str()),
-    };
-
-    let selected_file = selected_file_version(&file_info, &encoding);
-    let compressed = if selected_file.is_none() && encoding != EncodingType::NotAcceptable {
-        match compress_file_blocking(&file_info.original.path, encoding.clone()) {
-            Ok(compressed) => Some(compressed),
-            Err(e) => {
-                error!(
-                    "Compression failed for {}: {e}",
-                    file_info.original.path.display()
-                );
-                let mut headers = get_error_headers!(close_connection_on_failed);
-                headers.insert(header::VARY, file_vary_header(allow_ranges));
-                return session
-                    .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                    .headers(&headers)?
-                    .body(Bytes::new())
-                    .eom();
-            }
-        }
-    } else {
-        None
-    };
-    let etag_to_send = if let Some((_, etag)) = &compressed {
-        etag.clone()
-    } else {
-        rep_etag(
-            &selected_file.unwrap_or(&file_info.original).etag,
-            applied_encoding,
-        )
-    };
-
-    // Normal request errors (such as 406) win; otherwise If-Match must run
-    // before If-None-Match, range handling and sending the response body.
-    if encoding != EncodingType::NotAcceptable
-        && session.req_header(&header::IF_MATCH).is_some()
-        && !if_match_satisfied(&session.req_headers(), &etag_to_send)
-    {
-        let mut headers = get_error_headers!(close_connection_on_failed);
-        headers.insert(header::VARY, file_vary_header(allow_ranges));
-        return session
-            .status_code(StatusCode::PRECONDITION_FAILED)
-            .headers(&headers)?
-            .body(Bytes::new())
-            .eom();
+            choose_encoding(&accept, &mime_type, &[EncodingType::None]) == EncodingType::None
+        });
+    if identity_acceptable && session.req_header(&header::IF_MATCH).is_none() {
+        return None;
     }
-
-    if encoding != EncodingType::NotAcceptable
-        && let Some(header_val) = session.req_header(&header::IF_NONE_MATCH)
-        && if_none_match_contains(&header_val, &etag_to_send)
-    {
-        if let Some(enc) = applied_encoding {
-            rsp_headers.insert(
-                header::CONTENT_ENCODING,
-                HeaderValue::from_str(enc).map_err(std::io::Error::other)?,
-            );
-        }
-        rsp_headers.extend([
-            (
-                header::ETAG,
-                HeaderValue::from_str(&etag_to_send).map_err(std::io::Error::other)?,
-            ),
-            (
-                header::LAST_MODIFIED,
-                HeaderValue::from_str(&file_info.last_modified_str)
-                    .map_err(std::io::Error::other)?,
-            ),
-        ]);
-
-        return session
-            .status_code(StatusCode::NOT_MODIFIED)
-            .headers(&rsp_headers)?
-            .body(Bytes::new())
-            .eom();
-    }
-
-    if encoding == EncodingType::NotAcceptable {
-        let mut headers = get_error_headers!(close_connection_on_failed);
-        headers.insert(header::VARY, file_vary_header(allow_ranges));
-        return session
-            .status_code(StatusCode::NOT_ACCEPTABLE)
-            .headers(&headers)?
-            .body(Bytes::new())
-            .eom();
-    }
-
-    if let Some((body, _)) = compressed {
-        apply_compressed_headers(
-            &mut rsp_headers,
-            &file_info,
-            encoding.as_str(),
-            disable_content_length,
-            &etag_to_send,
-            body.len(),
-        )?;
-        let body = if session.req_method() == http::Method::HEAD {
-            Bytes::new()
-        } else {
-            body
-        };
-        return session
-            .status_code(StatusCode::OK)
-            .headers(&rsp_headers)?
-            .body(body)
-            .eom();
-    }
-
-    // Not-acceptable and compressed-on-the-fly responses returned above.
-    let Some(selected_file) = selected_file else {
-        return Err(std::io::Error::other("no file representation to serve"));
-    };
-    let (file_path, total_size) = (selected_file.path.clone(), selected_file.stamp.size);
-    if let Some(enc) = applied_encoding {
-        rsp_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
-    }
-
-    // If-Range matching is not implemented yet; keep returning the complete
-    // representation rather than applying an unchecked conditional range.
-    let range = if session.req_header(&header::IF_RANGE).is_some() {
-        ByteRange::Ignored
-    } else {
-        range_header
-            .as_ref()
-            .map_or(ByteRange::Ignored, |h| parse_byte_range(h, total_size))
-    };
-
-    if range == ByteRange::Unsatisfiable {
-        let mut headers = get_error_headers!(close_connection_on_failed);
-        headers.insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes */{total_size}"))
-                .map_err(std::io::Error::other)?,
-        );
-        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        headers.insert(header::VARY, file_vary_header(allow_ranges));
-        return session
-            .status_code(StatusCode::RANGE_NOT_SATISFIABLE)
-            .headers(&headers)?
-            .body(Bytes::new())
-            .eom();
-    }
-
-    rsp_headers.extend([
-        (
-            header::CONTENT_TYPE,
-            HeaderValue::from_str(&file_info.mime_type).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::LAST_MODIFIED,
-            HeaderValue::from_str(&file_info.last_modified_str).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(content_disposition).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::ETAG,
-            HeaderValue::from_str(&etag_to_send).map_err(std::io::Error::other)?,
-        ),
-    ]);
-
-    let (status, start, end) = if let ByteRange::Satisfiable(r) = range {
-        rsp_headers.insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes {}-{}/{}", r.start, r.end - 1, total_size))
-                .map_err(std::io::Error::other)?,
-        );
-        if !disable_content_length {
-            let content_length = r.end - r.start;
-            rsp_headers.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&content_length.to_string())
-                    .map_err(std::io::Error::other)?,
-            );
-        }
-        (StatusCode::PARTIAL_CONTENT, r.start, r.end)
-    } else {
-        if !disable_content_length {
-            rsp_headers.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&total_size.to_string()).map_err(std::io::Error::other)?,
-            );
-        }
-        (StatusCode::OK, 0, total_size)
-    };
-
-    if allow_ranges {
-        rsp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    }
-
-    if session.req_method() == http::Method::HEAD {
-        return session
-            .status_code(status)
-            .headers(&rsp_headers)?
-            .body(Bytes::new())
-            .eom();
-    }
-
-    session.status_code(status);
-    session.headers(&rsp_headers)?;
-    *file_tuple = Some((status, file_path, start, end));
-    Ok(())
+    let mut response = error_response(StatusCode::SERVICE_UNAVAILABLE, opts);
+    response
+        .headers
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    Some(response)
 }
 
-async fn serve_fn_async<S: Session>(
-    session: &mut S,
-    file_info: FileInfo,
-    encoding_order: &[EncodingType],
-    min_max_compress_thresholds: (u64, u64),
-    content_disposition_allow_ranges: (&str, bool),
-    file_tuple: &mut Option<(StatusCode, PathBuf, u64, u64)>,
-    close_connection_on_failed_and_disable_content_length: (bool, bool),
-) -> std::io::Result<()> {
-    let (min_bytes_on_the_fly_size, max_bytes_on_the_fly_size) = min_max_compress_thresholds;
-
-    let (content_disposition, allow_ranges) = content_disposition_allow_ranges;
-    let (close_connection_on_failed, disable_content_length) =
-        close_connection_on_failed_and_disable_content_length;
-
-    let range_header = if allow_ranges && session.req_method() == http::Method::GET {
-        session.req_header(&header::RANGE)
-    } else {
-        None
-    };
-    let range_requested = range_header.is_some();
-    // Asset offsets refer to the original file. Disable sidecars as well as
-    // on-the-fly compression, but still reject an explicit identity exclusion.
-    let encoding_order: &[EncodingType] = if range_requested {
-        &[EncodingType::None]
-    } else {
-        encoding_order
-    };
-
-    let encoding = match session.req_header(&header::ACCEPT_ENCODING) {
-        Some(val) => {
-            let mime_type: Mime = file_info
-                .mime_type
-                .parse()
-                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-            choose_encoding(&val, &mime_type, encoding_order)
-        }
-        _ => EncodingType::None,
-    };
-
-    let can_compress = file_info.original.stamp.size >= min_bytes_on_the_fly_size
-        && file_info.original.stamp.size <= max_bytes_on_the_fly_size
-        && !range_requested;
-    let encoding = available_file_encoding(&file_info, encoding, can_compress);
-
-    let mut rsp_headers = http::HeaderMap::new();
-    rsp_headers.insert(header::VARY, file_vary_header(allow_ranges));
-    let applied_encoding = match encoding {
-        EncodingType::None | EncodingType::NotAcceptable => None,
-        _ => Some(encoding.as_str()),
-    };
-
-    let selected_file = selected_file_version(&file_info, &encoding);
-    let compressed = if selected_file.is_none() && encoding != EncodingType::NotAcceptable {
-        match compress_file_async(&file_info.original.path, encoding.clone()).await {
-            Ok(compressed) => Some(compressed),
-            Err(e) => {
-                error!(
-                    "Compression failed for {}: {e}",
-                    file_info.original.path.display()
-                );
-                let mut headers = get_error_headers!(close_connection_on_failed);
-                headers.insert(header::VARY, file_vary_header(allow_ranges));
-                return session
-                    .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                    .headers(&headers)?
-                    .body(Bytes::new())
-                    .eom_async()
-                    .await;
-            }
-        }
-    } else {
-        None
-    };
-    let etag_to_send = if let Some((_, etag)) = &compressed {
-        etag.clone()
-    } else {
-        rep_etag(
-            &selected_file.unwrap_or(&file_info.original).etag,
-            applied_encoding,
-        )
-    };
-
-    // Normal request errors (such as 406) win; otherwise If-Match must run
-    // before If-None-Match, range handling and sending the response body.
-    if encoding != EncodingType::NotAcceptable
-        && session.req_header(&header::IF_MATCH).is_some()
-        && !if_match_satisfied(&session.req_headers(), &etag_to_send)
-    {
-        let mut headers = get_error_headers!(close_connection_on_failed);
-        headers.insert(header::VARY, file_vary_header(allow_ranges));
-        return session
-            .status_code(StatusCode::PRECONDITION_FAILED)
-            .headers(&headers)?
-            .body(Bytes::new())
-            .eom_async()
-            .await;
-    }
-
-    if encoding != EncodingType::NotAcceptable
-        && let Some(header_val) = session.req_header(&header::IF_NONE_MATCH)
-        && if_none_match_contains(&header_val, &etag_to_send)
-    {
-        if let Some(enc) = applied_encoding {
-            rsp_headers.insert(
-                header::CONTENT_ENCODING,
-                HeaderValue::from_str(enc).map_err(std::io::Error::other)?,
-            );
-        }
-        rsp_headers.extend([
-            (
-                header::ETAG,
-                HeaderValue::from_str(&etag_to_send).map_err(std::io::Error::other)?,
-            ),
-            (
-                header::LAST_MODIFIED,
-                HeaderValue::from_str(&file_info.last_modified_str)
-                    .map_err(std::io::Error::other)?,
-            ),
-        ]);
-
-        return session
-            .status_code(StatusCode::NOT_MODIFIED)
-            .headers(&rsp_headers)?
-            .body(Bytes::new())
-            .eom_async()
-            .await;
-    }
-
-    if encoding == EncodingType::NotAcceptable {
-        let mut headers = get_error_headers!(close_connection_on_failed);
-        headers.insert(header::VARY, file_vary_header(allow_ranges));
-        return session
-            .status_code(StatusCode::NOT_ACCEPTABLE)
-            .headers(&headers)?
-            .body(Bytes::new())
-            .eom_async()
-            .await;
-    }
-
-    if let Some((body, _)) = compressed {
-        apply_compressed_headers(
-            &mut rsp_headers,
-            &file_info,
-            encoding.as_str(),
-            disable_content_length,
-            &etag_to_send,
-            body.len(),
-        )?;
-        let body = if session.req_method() == http::Method::HEAD {
-            Bytes::new()
-        } else {
-            body
-        };
-        return session
-            .status_code(StatusCode::OK)
-            .headers(&rsp_headers)?
-            .body(body)
-            .eom_async()
-            .await;
-    }
-
-    // Not-acceptable and compressed-on-the-fly responses returned above.
-    let Some(selected_file) = selected_file else {
-        return Err(std::io::Error::other("no file representation to serve"));
-    };
-    let (file_path, total_size) = (selected_file.path.clone(), selected_file.stamp.size);
-    if let Some(enc) = applied_encoding {
-        rsp_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
-    }
-
-    // If-Range matching is not implemented yet; keep returning the complete
-    // representation rather than applying an unchecked conditional range.
-    let range = if session.req_header(&header::IF_RANGE).is_some() {
-        ByteRange::Ignored
-    } else {
-        range_header
-            .as_ref()
-            .map_or(ByteRange::Ignored, |h| parse_byte_range(h, total_size))
-    };
-
-    if range == ByteRange::Unsatisfiable {
-        let mut headers = get_error_headers!(close_connection_on_failed);
-        headers.insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes */{total_size}"))
-                .map_err(std::io::Error::other)?,
-        );
-        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        headers.insert(header::VARY, file_vary_header(allow_ranges));
-        return session
-            .status_code(StatusCode::RANGE_NOT_SATISFIABLE)
-            .headers(&headers)?
-            .body(Bytes::new())
-            .eom_async()
-            .await;
-    }
-
-    rsp_headers.extend([
-        (
-            header::CONTENT_TYPE,
-            HeaderValue::from_str(&file_info.mime_type).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::LAST_MODIFIED,
-            HeaderValue::from_str(&file_info.last_modified_str).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(content_disposition).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::ETAG,
-            HeaderValue::from_str(&etag_to_send).map_err(std::io::Error::other)?,
-        ),
-    ]);
-
-    let (status, start, end) = if let ByteRange::Satisfiable(r) = range {
-        rsp_headers.insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes {}-{}/{}", r.start, r.end - 1, total_size))
-                .map_err(std::io::Error::other)?,
-        );
-        if !disable_content_length {
-            let content_length = r.end - r.start;
-            rsp_headers.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&content_length.to_string())
-                    .map_err(std::io::Error::other)?,
-            );
-        }
-        (StatusCode::PARTIAL_CONTENT, r.start, r.end)
-    } else {
-        if !disable_content_length {
-            rsp_headers.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&total_size.to_string()).map_err(std::io::Error::other)?,
-            );
-        }
-        (StatusCode::OK, 0, total_size)
-    };
-
-    if allow_ranges {
-        rsp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    }
-
-    if session.req_method() == http::Method::HEAD {
-        return session
-            .status_code(status)
-            .headers(&rsp_headers)?
-            .body(Bytes::new())
-            .eom_async()
-            .await;
-    }
-
-    session.status_code(status);
-    session.headers(&rsp_headers)?;
-    *file_tuple = Some((status, file_path, start, end));
-    Ok(())
+fn compression_error(info: &FileInfo, e: std::io::Error, opts: &ServeOptions<'_>) -> Prepared {
+    error!(
+        "Compression failed for {}: {e}",
+        info.original.path.display()
+    );
+    error_response(StatusCode::INTERNAL_SERVER_ERROR, opts)
 }
 
-#[cfg(all(feature = "net-h3-server", target_os = "linux"))]
-async fn serve_async_fn<S: Session>(
-    session: &mut S,
-    path: &PathBuf,
-    file_cache: &FileCache,
-    encoding_order: &[EncodingType],
-    min_max_compress_thresholds: (u64, u64),
-    file_tuple: &mut Option<(StatusCode, PathBuf, u64, u64)>,
-) -> std::io::Result<()> {
-    let (min_bytes_on_the_fly_size, max_bytes_on_the_fly_size) = min_max_compress_thresholds;
-    const DISABLE_CONTENT_LENGTH: bool = true;
-
-    // meta
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(meta) => meta,
-        Err(e) => {
+fn lookup_response(
+    lookup: Lookup,
+    path: &Path,
+    opts: &ServeOptions<'_>,
+) -> Result<Arc<FileInfo>, Box<Prepared>> {
+    match lookup {
+        Lookup::Found(info) => Ok(info),
+        Lookup::Missing(e) => {
             error!(
-                "File server failed to get metadata for path: {}: {}",
-                path.display(),
-                e
+                "File server failed to get metadata for path: {}: {e}",
+                path.display()
             );
-            return session
-                .status_code(StatusCode::NOT_FOUND)
-                .body(Bytes::new())
-                .eom_async()
-                .await;
+            Err(Box::new(Prepared {
+                status: StatusCode::NOT_FOUND,
+                headers: get_error_headers!(opts.close_on_error),
+                body: Bytes::new(),
+            }))
         }
-    };
-
-    let file_info = match get_file_info_async(path, meta, file_cache).await {
-        Ok(info) => info,
-        Err(e) => {
+        Lookup::Invalid(e) => {
             error!("Failed to validate file {}: {e}", path.display());
-            let headers = get_error_headers!(false);
-            return session
-                .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                .headers(&headers)?
-                .body(Bytes::new())
-                .eom_async()
-                .await;
+            Err(Box::new(Prepared {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                headers: get_error_headers!(opts.close_on_error),
+                body: Bytes::new(),
+            }))
         }
-    };
-
-    // Reuse same logic as async fn: but content-disposition fixed to inline for h3
-    serve_fn_async(
-        session,
-        file_info,
-        encoding_order,
-        (min_bytes_on_the_fly_size, max_bytes_on_the_fly_size),
-        ("inline", true),
-        file_tuple,
-        (false, DISABLE_CONTENT_LENGTH),
-    )
-    .await
+    }
 }
 
-// Read an exact extent of a file. A file that shrank since its metadata was
-// cached fails with UnexpectedEof instead of faulting a mapping or panicking.
-fn read_file_extent(path: &Path, start: u64, len: u64) -> std::io::Result<Bytes> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(start))?;
-    let size = usize::try_from(len).map_err(std::io::Error::other)?;
-    let mut body = vec![0; size];
-    file.read_exact(&mut body)?;
-    Ok(Bytes::from(body))
+fn select<S: Session>(session: &S, info: &FileInfo, opts: &ServeOptions<'_>) -> Selection {
+    let range = if opts.allow_ranges && session.req_method() == http::Method::GET {
+        session.req_header(&header::RANGE)
+    } else {
+        None
+    };
+    // Asset offsets refer to the original file. Disable sidecars as well as
+    // on-the-fly compression, but still reject an explicit identity exclusion.
+    let encoding_order: &[EncodingType] = if range.is_some() {
+        &[EncodingType::None]
+    } else {
+        opts.encoding_order
+    };
+    let encoding = match session.req_header(&header::ACCEPT_ENCODING) {
+        Some(val) => {
+            let mime_type: Mime = info
+                .mime_type
+                .parse()
+                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+            choose_encoding(&val, &mime_type, encoding_order)
+        }
+        _ => EncodingType::None,
+    };
+    let (min_size, max_size) = opts.compress_sizes;
+    let size = info.original.stamp.size;
+    let can_compress = size >= min_size && size <= max_size && range.is_none();
+    Selection {
+        encoding: available_file_encoding(info, encoding, can_compress),
+        range,
+    }
+}
+
+// Decide the response. `dynamic` is the on-the-fly compressed representation
+// when the selection needs one; its cached validator answers preconditions
+// and HEAD without compressing.
+fn plan<S: Session>(
+    session: &S,
+    info: &FileInfo,
+    selection: &Selection,
+    dynamic: Option<&Compressed>,
+    opts: &ServeOptions<'_>,
+) -> std::io::Result<Plan> {
+    let encoding = &selection.encoding;
+    // Normal request errors (such as 406) win over preconditions.
+    if *encoding == EncodingType::NotAcceptable {
+        return Ok(Plan::Respond(error_response(
+            StatusCode::NOT_ACCEPTABLE,
+            opts,
+        )));
+    }
+    let applied_encoding = match encoding {
+        EncodingType::None | EncodingType::NotAcceptable => None,
+        _ => Some(encoding.as_str()),
+    };
+    let selected = selected_file_version(info, encoding);
+    let etag = match (selected, dynamic) {
+        (Some(version), _) => rep_etag(&version.etag, applied_encoding),
+        (None, Some(dynamic)) => dynamic.etag.clone(),
+        (None, None) => return Err(std::io::Error::other("no file representation to serve")),
+    };
+
+    // If-Match must run before If-None-Match, range handling and the body.
+    if session.req_header(&header::IF_MATCH).is_some()
+        && !if_match_satisfied(&session.req_headers(), &etag)
+    {
+        return Ok(Plan::Respond(error_response(
+            StatusCode::PRECONDITION_FAILED,
+            opts,
+        )));
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::VARY, file_vary_header(opts.allow_ranges));
+    if let Some(enc) = applied_encoding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
+    let etag_value = HeaderValue::from_str(&etag).map_err(std::io::Error::other)?;
+    let last_modified =
+        HeaderValue::from_str(&info.last_modified_str).map_err(std::io::Error::other)?;
+
+    if let Some(header_val) = session.req_header(&header::IF_NONE_MATCH)
+        && if_none_match_contains(&header_val, &etag)
+    {
+        headers.insert(header::ETAG, etag_value);
+        headers.insert(header::LAST_MODIFIED, last_modified);
+        return Ok(Plan::Respond(Prepared {
+            status: StatusCode::NOT_MODIFIED,
+            headers,
+            body: Bytes::new(),
+        }));
+    }
+
+    let head = session.req_method() == http::Method::HEAD;
+    let content_type = HeaderValue::from_str(&info.mime_type).map_err(std::io::Error::other)?;
+    let Some(version) = selected else {
+        let Some(dynamic) = dynamic else {
+            return Err(std::io::Error::other("no file representation to serve"));
+        };
+        let body = match (&dynamic.body, head) {
+            (_, true) => Bytes::new(),
+            (Some(body), false) => body.clone(),
+            (None, false) => return Ok(Plan::NeedBody),
+        };
+        if !opts.disable_content_length {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(dynamic.len));
+        }
+        headers.insert(header::CONTENT_TYPE, content_type);
+        headers.insert(header::ETAG, etag_value);
+        headers.insert(header::LAST_MODIFIED, last_modified);
+        return Ok(Plan::Respond(Prepared {
+            status: StatusCode::OK,
+            headers,
+            body,
+        }));
+    };
+
+    let total_size = version.stamp.size;
+    // If-Range matching is not implemented yet; keep returning the complete
+    // representation rather than applying an unchecked conditional range.
+    let range = if session.req_header(&header::IF_RANGE).is_some() {
+        ByteRange::Ignored
+    } else {
+        selection
+            .range
+            .as_ref()
+            .map_or(ByteRange::Ignored, |h| parse_byte_range(h, total_size))
+    };
+
+    if range == ByteRange::Unsatisfiable {
+        let mut response = error_response(StatusCode::RANGE_NOT_SATISFIABLE, opts);
+        response.headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{total_size}"))
+                .map_err(std::io::Error::other)?,
+        );
+        response
+            .headers
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return Ok(Plan::Respond(response));
+    }
+
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(header::LAST_MODIFIED, last_modified);
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(opts.content_disposition).map_err(std::io::Error::other)?,
+    );
+    headers.insert(header::ETAG, etag_value);
+
+    let (status, start, end) = if let ByteRange::Satisfiable(r) = range {
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {}-{}/{}", r.start, r.end - 1, total_size))
+                .map_err(std::io::Error::other)?,
+        );
+        (StatusCode::PARTIAL_CONTENT, r.start, r.end)
+    } else {
+        (StatusCode::OK, 0, total_size)
+    };
+    if !opts.disable_content_length {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
+    }
+    if opts.allow_ranges {
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+
+    if head {
+        return Ok(Plan::Respond(Prepared {
+            status,
+            headers,
+            body: Bytes::new(),
+        }));
+    }
+    Ok(Plan::File(FilePlan {
+        status,
+        headers,
+        version: version.clone(),
+        start,
+        end,
+    }))
+}
+
+#[cfg(feature = "net-h1-server")]
+fn send_prepared<S: Session>(session: &mut S, response: Prepared) -> std::io::Result<()> {
+    session
+        .status_code(response.status)
+        .headers(&response.headers)?
+        .body(response.body)
+        .eom()
+}
+
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn send_prepared_async<S: Session>(
+    session: &mut S,
+    response: Prepared,
+) -> std::io::Result<()> {
+    session
+        .status_code(response.status)
+        .headers(&response.headers)?
+        .body(response.body)
+        .eom_async()
+        .await
+}
+
+// Answer every response that needs no bytes from the file, or return what to
+// send from it.
+#[cfg(feature = "net-h1-server")]
+fn prepare<S: Session>(
+    session: &mut S,
+    info: &FileInfo,
+    cache: &FileCache,
+    opts: &ServeOptions<'_>,
+) -> std::io::Result<Option<FilePlan>> {
+    let mut selection = select(session, info, opts);
+    let mut dynamic = None;
+    let mut need_body = false;
+    // Two rounds at most: the second compresses again when only the validator
+    // was still cached and the response needs the body.
+    loop {
+        if let Some(key) = dynamic_key(info, &selection.encoding) {
+            if dynamic.is_none() {
+                dynamic = cache.inner.compressed(&key);
+            }
+            if dynamic.is_none() || need_body {
+                match compress_now(cache, info, key) {
+                    Compression::Done(compressed) => dynamic = Some(compressed),
+                    Compression::Busy => {
+                        if let Some(response) = busy_response(session, info, opts) {
+                            return send_prepared(session, response).map(|()| None);
+                        }
+                        selection.encoding = EncodingType::None;
+                        dynamic = None;
+                    }
+                    Compression::Failed(e) => {
+                        return send_prepared(session, compression_error(info, e, opts))
+                            .map(|()| None);
+                    }
+                }
+            }
+        }
+        match plan(session, info, &selection, dynamic.as_ref(), opts)? {
+            Plan::Respond(response) => return send_prepared(session, response).map(|()| None),
+            Plan::File(file) => return Ok(Some(file)),
+            Plan::NeedBody if !need_body => need_body = true,
+            Plan::NeedBody => return Err(std::io::Error::other("compressed body unavailable")),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn prepare_async<S: Session>(
+    session: &mut S,
+    info: &FileInfo,
+    cache: &FileCache,
+    opts: &ServeOptions<'_>,
+) -> std::io::Result<Option<FilePlan>> {
+    let mut selection = select(session, info, opts);
+    let mut dynamic = None;
+    let mut need_body = false;
+    loop {
+        if let Some(key) = dynamic_key(info, &selection.encoding) {
+            if dynamic.is_none() {
+                dynamic = cache.inner.compressed(&key);
+            }
+            if dynamic.is_none() || need_body {
+                match compress_async(cache, info, key).await {
+                    Compression::Done(compressed) => dynamic = Some(compressed),
+                    Compression::Busy => {
+                        if let Some(response) = busy_response(session, info, opts) {
+                            return send_prepared_async(session, response).await.map(|()| None);
+                        }
+                        selection.encoding = EncodingType::None;
+                        dynamic = None;
+                    }
+                    Compression::Failed(e) => {
+                        return send_prepared_async(session, compression_error(info, e, opts))
+                            .await
+                            .map(|()| None);
+                    }
+                }
+            }
+        }
+        match plan(session, info, &selection, dynamic.as_ref(), opts)? {
+            Plan::Respond(response) => {
+                return send_prepared_async(session, response).await.map(|()| None);
+            }
+            Plan::File(file) => return Ok(Some(file)),
+            Plan::NeedBody if !need_body => need_body = true,
+            Plan::NeedBody => return Err(std::io::Error::other("compressed body unavailable")),
+        }
+    }
 }
 
 // Once body streaming starts, an error must close the connection: the client
 // still expects the advertised bytes and cannot parse a second HTTP response.
+#[cfg(any(feature = "net-h1-server", feature = "net-h2-server"))]
 fn abort_file_stream(error: std::io::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::ConnectionAborted, error)
+}
+
+fn stream_threshold(configured: u64) -> u64 {
+    if configured == 0 {
+        256 * 1024
+    } else {
+        configured
+    }
+}
+
+// Open the version an ETag describes at `start`, failing if the path now
+// names another file or the file changed.
+#[cfg(feature = "net-h1-server")]
+fn open_version(version: &FileVersion, start: u64) -> std::io::Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(&version.path)?;
+    ensure_unchanged(&file.metadata()?, &version.stamp, &version.path)?;
+    file.seek(SeekFrom::Start(start))?;
+    Ok(file)
 }
 
 #[cfg(feature = "net-h1-server")]
 pub fn serve_h1<S: Session>(
     session: &mut S,
-    path: &PathBuf,
+    path: &Path,
     file_cache: &FileCache,
     encoding_order: &[EncodingType],
     min_max_compress_thresholds: (u64, u64),
     stream_threshold_and_chunk_size: (u64, usize),
     content_disposition_allow_ranges: (&str, bool),
 ) -> std::io::Result<()> {
-    let mut file_tuple: Option<(StatusCode, PathBuf, u64, u64)> = None;
-
-    // meta
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(e) => {
-            error!(
-                "File server failed to get metadata for path: {}: {}",
-                path.display(),
-                e
-            );
-            let headers = get_error_headers!(true);
-            return session
-                .status_code(StatusCode::NOT_FOUND)
-                .headers(&headers)?
-                .body(Bytes::new())
-                .eom();
-        }
-    };
-
-    // file cache lookup
-    const CLOSE_CONNECTION_ON_FAILED: bool = true;
-    let file_info = match get_file_info(path, meta, file_cache) {
-        Ok(info) => info,
-        Err(e) => {
-            error!("Failed to validate file {}: {e}", path.display());
-            let headers = get_error_headers!(CLOSE_CONNECTION_ON_FAILED);
-            return session
-                .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                .headers(&headers)?
-                .body(Bytes::new())
-                .eom();
-        }
-    };
-
-    // Handle headers, range parsing, etc.
-    serve_fn(
-        session,
-        file_info,
+    let opts = ServeOptions {
         encoding_order,
-        min_max_compress_thresholds,
-        content_disposition_allow_ranges,
-        &mut file_tuple,
-        (CLOSE_CONNECTION_ON_FAILED, false),
-    )?;
-
-    // If we have a file tuple, it means it is ready to be served
-    if let Some((status, file_path, start, end)) = file_tuple {
-        let bytes_to_send = end - start;
-
-        // HEAD already handled inside serve_fn
-        if bytes_to_send == 0 {
-            return session.status_code(status).body(Bytes::new()).eom();
-        }
-
-        let stream_threshold = if stream_threshold_and_chunk_size.0 == 0 {
-            256 * 1024
-        } else {
-            stream_threshold_and_chunk_size.0
-        };
-
-        // Snapshot small responses before headers. mmap could fault if a file
-        // is truncated during delivery, and stale ranges could panic on slicing.
-        if bytes_to_send < stream_threshold {
-            let body =
-                read_file_extent(&file_path, start, bytes_to_send).map_err(abort_file_stream)?;
-            return session.status_code(status).body(body).eom();
-        }
-
-        // Open the file before sending streaming headers.
-        let file = match std::fs::File::open(&file_path) {
-            Ok(f) => f,
-            Err(e) => {
-                error!("Failed to open file: {}: {}", file_path.display(), e);
-                let headers = get_error_headers!(true);
-                return session
-                    .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                    .headers(&headers)?
-                    .body(Bytes::new())
-                    .eom();
-            }
-        };
-
-        {
-            use std::io::{Read, Seek, SeekFrom};
-
-            let mut f = file;
-            f.seek(SeekFrom::Start(start))?;
-
-            session.status_code(status);
-            session.start_h1_streaming().map_err(abort_file_stream)?;
-
-            let stream_chunk = if stream_threshold_and_chunk_size.1 == 0 {
-                64 * 1024 // 64 KB
-            } else {
-                stream_threshold_and_chunk_size.1
-            };
-
-            let mut remaining = bytes_to_send;
-            let mut buf = vec![0u8; remaining.min(stream_chunk as u64) as usize];
-
-            while remaining > 0 {
-                let to_read = remaining.min(buf.len() as u64) as usize;
-                let n = match f.read(&mut buf[..to_read]) {
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    result => result.map_err(abort_file_stream)?,
-                };
-                if n == 0 {
-                    return Err(abort_file_stream(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "file ended before the advertised response length",
-                    )));
-                }
-                remaining -= n as u64;
-
-                session
-                    .send_h1_data(&buf[..n], remaining == 0)
-                    .map_err(abort_file_stream)?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "net-h2-server")]
-pub async fn serve_h1_async<S: Session>(
-    session: &mut S,
-    path: &PathBuf,
-    file_cache: &FileCache,
-    encoding_order: &[EncodingType],
-    min_max_compress_thresholds: (u64, u64),
-    stream_threshold_and_chunk_size: (u64, usize),
-    content_disposition_allow_ranges: (&str, bool),
-) -> std::io::Result<()> {
-    use std::io::SeekFrom;
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-    let mut file_tuple: Option<(StatusCode, PathBuf, u64, u64)> = None;
-
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
-        Err(e) => {
-            error!(
-                "File server failed to get metadata for path: {}: {}",
-                path.display(),
-                e
-            );
-
-            let headers = get_error_headers!(true);
-            return session
-                .status_code(StatusCode::NOT_FOUND)
-                .headers(&headers)?
-                .body(Bytes::new())
-                .eom_async()
-                .await;
-        }
+        compress_sizes: min_max_compress_thresholds,
+        content_disposition: content_disposition_allow_ranges.0,
+        allow_ranges: content_disposition_allow_ranges.1,
+        close_on_error: true,
+        disable_content_length: false,
     };
-
-    // file cache lookup
-    const CLOSE_CONNECTION_ON_FAILED: bool = true;
-    let file_info = match get_file_info_async(path, meta, file_cache).await {
+    let info = match lookup_response(file_cache.inner.lookup(path), path, &opts) {
         Ok(info) => info,
-        Err(e) => {
-            error!("Failed to validate file {}: {e}", path.display());
-            let headers = get_error_headers!(CLOSE_CONNECTION_ON_FAILED);
-            return session
-                .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                .headers(&headers)?
-                .body(Bytes::new())
-                .eom_async()
-                .await;
-        }
+        Err(response) => return send_prepared(session, *response),
     };
-
-    // async path must use serve_fn_async
-    serve_fn_async(
-        session,
-        file_info,
-        encoding_order,
-        min_max_compress_thresholds,
-        content_disposition_allow_ranges,
-        &mut file_tuple,
-        (CLOSE_CONNECTION_ON_FAILED, false),
-    )
-    .await?;
-
-    // If serve_fn already responded (HEAD / 304 / 406 etc.), it wouldn't set file_tuple.
-    let Some((status, file_path, start, end)) = file_tuple else {
+    let Some(plan) = prepare(session, &info, file_cache, &opts)? else {
         return Ok(());
     };
-
-    let bytes_to_send = end - start;
-
-    // 0 bytes
+    let bytes_to_send = plan.end - plan.start;
     if bytes_to_send == 0 {
-        return session
-            .status_code(status)
-            .body(Bytes::new())
-            .eom_async()
-            .await;
+        return send_prepared(
+            session,
+            Prepared {
+                status: plan.status,
+                headers: plan.headers,
+                body: Bytes::new(),
+            },
+        );
     }
 
-    // Apply the streaming threshold to both ranges and full downloads.
-    let stream_threshold = if stream_threshold_and_chunk_size.0 == 0 {
-        256 * 1024
-    } else {
-        stream_threshold_and_chunk_size.0
+    // Send the bytes the ETag describes: open the file and check it is still
+    // that version before staging any header.
+    let mut file = match open_version(&plan.version, plan.start) {
+        Ok(file) => file,
+        Err(e) => {
+            error!("Failed to open file {}: {e}", plan.version.path.display());
+            return send_prepared(
+                session,
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, &opts),
+            );
+        }
     };
 
-    // Snapshot a small response with runtime file I/O before sending headers.
-    if bytes_to_send < stream_threshold {
-        let mut file = tokio::fs::File::open(&file_path)
-            .await
-            .map_err(abort_file_stream)?;
-        file.seek(std::io::SeekFrom::Start(start))
-            .await
-            .map_err(abort_file_stream)?;
-        let size = usize::try_from(bytes_to_send).map_err(std::io::Error::other)?;
-        let mut body = vec![0; size];
-        file.read_exact(&mut body)
-            .await
-            .map_err(abort_file_stream)?;
-        return session
-            .status_code(status)
-            .body(Bytes::from(body))
-            .eom_async()
-            .await;
+    // Snapshot small responses before headers. mmap could fault if a file
+    // is truncated during delivery, and stale ranges could panic on slicing.
+    if bytes_to_send < stream_threshold(stream_threshold_and_chunk_size.0) {
+        let body = usize::try_from(bytes_to_send)
+            .map_err(std::io::Error::other)
+            .and_then(|size| {
+                let mut body = vec![0; size];
+                file.read_exact(&mut body)?;
+                Ok(Bytes::from(body))
+            });
+        return match body {
+            Ok(body) => send_prepared(
+                session,
+                Prepared {
+                    status: plan.status,
+                    headers: plan.headers,
+                    body,
+                },
+            ),
+            Err(e) => {
+                error!("Failed to read file {}: {e}", plan.version.path.display());
+                send_prepared(
+                    session,
+                    error_response(StatusCode::INTERNAL_SERVER_ERROR, &opts),
+                )
+            }
+        };
     }
 
-    // Large body: bounded H1 streaming with the known Content-Length.
-    let chunk_size = if stream_threshold_and_chunk_size.1 == 0 {
-        64 * 1024
+    session.status_code(plan.status).headers(&plan.headers)?;
+    session.start_h1_streaming().map_err(abort_file_stream)?;
+
+    let stream_chunk = if stream_threshold_and_chunk_size.1 == 0 {
+        64 * 1024 // 64 KB
     } else {
         stream_threshold_and_chunk_size.1
     };
-
-    let mut f = tokio::fs::File::open(&file_path).await.map_err(|e| {
-        std::io::Error::other(format!("Failed to open file {}: {e}", file_path.display()))
-    })?;
-    f.seek(SeekFrom::Start(start)).await?;
-
-    session.status_code(status);
-    session
-        .start_h1_streaming_async()
-        .await
-        .map_err(abort_file_stream)?;
-
     let mut remaining = bytes_to_send;
-    let mut buf = vec![0u8; remaining.min(chunk_size as u64) as usize];
-
+    let mut buf = vec![0u8; remaining.min(stream_chunk as u64) as usize];
     while remaining > 0 {
         let to_read = remaining.min(buf.len() as u64) as usize;
-        let n = match f.read(&mut buf[..to_read]).await {
+        let n = match file.read(&mut buf[..to_read]) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             result => result.map_err(abort_file_stream)?,
         };
@@ -976,158 +1321,243 @@ pub async fn serve_h1_async<S: Session>(
             )));
         }
         remaining -= n as u64;
-
         session
-            .send_h1_data_async(&buf[..n], remaining == 0)
-            .await
+            .send_h1_data(&buf[..n], remaining == 0)
             .map_err(abort_file_stream)?;
     }
-
     Ok(())
 }
 
-#[cfg(feature = "net-h2-server")]
-pub async fn serve_h2<S: Session>(
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn open_plan(plan: &FilePlan) -> std::io::Result<AsyncFileReader> {
+    AsyncFileReader::open(
+        &plan.version.path,
+        plan.start,
+        plan.end,
+        Some(&plan.version.stamp),
+    )
+    .await
+}
+
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn read_plan_body(reader: &mut AsyncFileReader, plan: &FilePlan) -> std::io::Result<Bytes> {
+    let size = usize::try_from(plan.end - plan.start).map_err(std::io::Error::other)?;
+    reader.read_exact_bytes(size).await
+}
+
+// Send a body read before staging any header, or a clean 500.
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn send_plan_body<S: Session>(
     session: &mut S,
-    path: &PathBuf,
+    plan: FilePlan,
+    body: std::io::Result<Bytes>,
+    opts: &ServeOptions<'_>,
+) -> std::io::Result<()> {
+    match body {
+        Ok(body) => {
+            send_prepared_async(
+                session,
+                Prepared {
+                    status: plan.status,
+                    headers: plan.headers,
+                    body,
+                },
+            )
+            .await
+        }
+        Err(e) => {
+            error!("Failed to read file {}: {e}", plan.version.path.display());
+            send_prepared_async(
+                session,
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, opts),
+            )
+            .await
+        }
+    }
+}
+
+// Read a small body whole before staging headers.
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn read_small_body(
+    reader: std::io::Result<AsyncFileReader>,
+    plan: &FilePlan,
+) -> std::io::Result<Bytes> {
+    let mut reader = reader?;
+    read_plan_body(&mut reader, plan).await
+}
+
+#[cfg(feature = "net-h2-server")]
+pub async fn serve_h1_async<S: Session>(
+    session: &mut S,
+    path: &Path,
     file_cache: &FileCache,
     encoding_order: &[EncodingType],
     min_max_compress_thresholds: (u64, u64),
     stream_threshold_and_chunk_size: (u64, usize),
     content_disposition_allow_ranges: (&str, bool),
 ) -> std::io::Result<()> {
-    let mut file_tuple: Option<(StatusCode, PathBuf, u64, u64)> = None;
-
-    // meta
-    let meta = match tokio::fs::metadata(&path).await {
-        Ok(meta) => meta,
-        Err(e) => {
-            error!(
-                "File server failed to get metadata for path: {}: {}",
-                path.display(),
-                e
-            );
-            return session
-                .status_code(StatusCode::NOT_FOUND)
-                .body(Bytes::new())
-                .eom_async()
-                .await;
-        }
-    };
-
-    // file cache lookup
-    const CLOSE_CONNECTION_ON_FAILED: bool = false;
-    let file_info = match get_file_info_async(path, meta, file_cache).await {
-        Ok(info) => info,
-        Err(e) => {
-            error!("Failed to validate file {}: {e}", path.display());
-            let headers = get_error_headers!(CLOSE_CONNECTION_ON_FAILED);
-            return session
-                .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                .headers(&headers)?
-                .body(Bytes::new())
-                .eom_async()
-                .await;
-        }
-    };
-
-    serve_fn_async(
-        session,
-        file_info,
+    let opts = ServeOptions {
         encoding_order,
-        min_max_compress_thresholds,
-        content_disposition_allow_ranges,
-        &mut file_tuple,
-        (CLOSE_CONNECTION_ON_FAILED, false),
-    )
-    .await?;
-
-    let Some((status, file_path, start, end)) = file_tuple else {
+        compress_sizes: min_max_compress_thresholds,
+        content_disposition: content_disposition_allow_ranges.0,
+        allow_ranges: content_disposition_allow_ranges.1,
+        close_on_error: true,
+        disable_content_length: false,
+    };
+    let info = match lookup_response(lookup_async(path, file_cache).await, path, &opts) {
+        Ok(info) => info,
+        Err(response) => return send_prepared_async(session, *response).await,
+    };
+    // HEAD / 304 / 406 and other bodiless responses are sent here.
+    let Some(plan) = prepare_async(session, &info, file_cache, &opts).await? else {
         return Ok(());
     };
-    let bytes_to_send = end - start;
+    let bytes_to_send = plan.end - plan.start;
     if bytes_to_send == 0 {
-        return session.body(Bytes::new()).eom_async().await;
+        return send_plan_body(session, plan, Ok(Bytes::new()), &opts).await;
     }
 
-    let stream_threshold = if stream_threshold_and_chunk_size.0 == 0 {
-        256 * 1024
-    } else {
-        stream_threshold_and_chunk_size.0
+    // Open the version the ETag describes before staging any header.
+    let reader = open_plan(&plan).await;
+    // Snapshot a small response before sending headers.
+    if bytes_to_send < stream_threshold(stream_threshold_and_chunk_size.0) {
+        let body = read_small_body(reader, &plan).await;
+        return send_plan_body(session, plan, body, &opts).await;
+    }
+    let mut reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => return send_plan_body(session, plan, Err(e), &opts).await,
     };
-    let mut file = H2FileReader::open(&file_path, start, end).await?;
-    if bytes_to_send >= stream_threshold {
-        // serve_fn_async already set the response headers, including the range.
-        return send_h2_file(
-            session,
-            status,
-            file,
-            bytes_to_send,
-            stream_threshold_and_chunk_size.1,
-        )
-        .await;
+
+    // Large body: bounded H1 streaming with the known Content-Length.
+    session.status_code(plan.status).headers(&plan.headers)?;
+    session
+        .start_h1_streaming_async()
+        .await
+        .map_err(abort_file_stream)?;
+    pump_file(
+        &mut reader,
+        bytes_to_send,
+        stream_threshold_and_chunk_size.1,
+        async |chunk: Bytes, last: bool| session.send_h1_data_async(&chunk, last).await,
+    )
+    .await
+    .map_err(abort_file_stream)
+}
+
+#[cfg(feature = "net-h2-server")]
+pub async fn serve_h2<S: Session>(
+    session: &mut S,
+    path: &Path,
+    file_cache: &FileCache,
+    encoding_order: &[EncodingType],
+    min_max_compress_thresholds: (u64, u64),
+    stream_threshold_and_chunk_size: (u64, usize),
+    content_disposition_allow_ranges: (&str, bool),
+) -> std::io::Result<()> {
+    let opts = ServeOptions {
+        encoding_order,
+        compress_sizes: min_max_compress_thresholds,
+        content_disposition: content_disposition_allow_ranges.0,
+        allow_ranges: content_disposition_allow_ranges.1,
+        close_on_error: false,
+        disable_content_length: false,
+    };
+    let info = match lookup_response(lookup_async(path, file_cache).await, path, &opts) {
+        Ok(info) => info,
+        Err(response) => return send_prepared_async(session, *response).await,
+    };
+    let Some(plan) = prepare_async(session, &info, file_cache, &opts).await? else {
+        return Ok(());
+    };
+    let bytes_to_send = plan.end - plan.start;
+    if bytes_to_send == 0 {
+        return send_plan_body(session, plan, Ok(Bytes::new()), &opts).await;
     }
 
-    // Buffer only the small-body path. File reads must not fault mmap pages or
-    // wait on the filesystem on the thread driving other connections.
-    let size = usize::try_from(bytes_to_send).map_err(std::io::Error::other)?;
-    let body = file.read_exact_bytes(size).await?;
-    session.status_code(status).body(body).eom_async().await
+    // Use the selected runtime's file I/O rather than mmap or blocking reads on
+    // the thread driving other connections.
+    let reader = open_plan(&plan).await;
+    if bytes_to_send < stream_threshold(stream_threshold_and_chunk_size.0) {
+        let body = read_small_body(reader, &plan).await;
+        return send_plan_body(session, plan, body, &opts).await;
+    }
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => return send_plan_body(session, plan, Err(e), &opts).await,
+    };
+    session.headers(&plan.headers)?;
+    send_h2_file(
+        session,
+        plan.status,
+        reader,
+        bytes_to_send,
+        stream_threshold_and_chunk_size.1,
+    )
+    .await
 }
 
 #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
 pub async fn serve_h3<S: Session>(
     session: &mut S,
-    path: &PathBuf,
+    path: &Path,
     file_cache: &FileCache,
     encoding_order: &[EncodingType],
     min_max_compress_thresholds: (u64, u64),
     stream_threshold_and_chunk_size: (u64, usize),
 ) -> std::io::Result<()> {
-    let mut file_tuple: Option<(StatusCode, PathBuf, u64, u64)> = None;
-    let result = serve_async_fn(
-        session,
-        path,
-        file_cache,
+    // HTTP/3 sends no Content-Length: only the stream's FIN ends the body.
+    let opts = ServeOptions {
         encoding_order,
-        min_max_compress_thresholds,
-        &mut file_tuple,
-    )
-    .await;
-
-    // If we have a file tuple, it means it is ready to be served
-    if let Some((status, file_path, start, end)) = file_tuple {
-        let bytes_to_send = end - start;
-
-        if bytes_to_send >= stream_threshold_and_chunk_size.0 {
-            return serve_h3_streaming(
-                session,
-                status,
-                &file_path,
-                start,
-                end,
-                stream_threshold_and_chunk_size.1,
-            )
-            .await;
-        } else {
-            // Send all at once
-            let body = match read_file_extent(&file_path, start, bytes_to_send) {
-                Ok(body) => body,
-                Err(e) => {
-                    error!("Failed to read file: {}: {}", file_path.display(), e);
-                    return session
-                        .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Bytes::new())
-                        .eom_async()
-                        .await;
-                }
-            };
-
-            return session.status_code(status).body(body).eom_async().await;
-        }
+        compress_sizes: min_max_compress_thresholds,
+        content_disposition: "inline",
+        allow_ranges: true,
+        close_on_error: false,
+        disable_content_length: true,
+    };
+    let info = match lookup_response(lookup_async(path, file_cache).await, path, &opts) {
+        Ok(info) => info,
+        Err(response) => return send_prepared_async(session, *response).await,
+    };
+    let Some(plan) = prepare_async(session, &info, file_cache, &opts).await? else {
+        return Ok(());
+    };
+    let bytes_to_send = plan.end - plan.start;
+    if bytes_to_send == 0 {
+        return send_plan_body(session, plan, Ok(Bytes::new()), &opts).await;
     }
 
-    result
+    let reader = open_plan(&plan).await;
+    if bytes_to_send < stream_threshold_and_chunk_size.0 {
+        let body = read_small_body(reader, &plan).await;
+        return send_plan_body(session, plan, body, &opts).await;
+    }
+    let mut reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => return send_plan_body(session, plan, Err(e), &opts).await,
+    };
+    // The plan already holds Content-Range and Accept-Ranges: add nothing.
+    session.status_code(plan.status).headers(&plan.headers)?;
+    session.start_h3_streaming().await?;
+    send_h3_body(
+        session,
+        &mut reader,
+        bytes_to_send,
+        stream_threshold_and_chunk_size.1,
+    )
+    .await
 }
 
 // Compression may fall back to identity when no sidecar exists and the file
@@ -1248,20 +1678,6 @@ fn if_none_match_contains(header: &HeaderValue, target: &str) -> bool {
         .any(|tag| tag == t_strong || tag == t_weak)
 }
 
-/// Create a file cache with specified capacity. For better performance use thread_local! to
-/// create per-thread caches.
-///
-/// ETags hash representation bytes. Unix caches reuse hashes while file identity,
-/// size, modification time and change time match. Other platforms rehash on each
-/// lookup. Publish assets atomically and keep them immutable during transfers.
-/// # Arguments
-/// * `capacity` - The initial capacity of the file cache
-/// # Returns
-/// A DashMap-based file cache
-pub fn load_file_cache(capacity: usize) -> FileCache {
-    DashMap::with_capacity(capacity)
-}
-
 fn selected_file_version<'a>(
     info: &'a FileInfo,
     encoding: &EncodingType,
@@ -1285,209 +1701,6 @@ fn digest_etag(digest: &[u8]) -> String {
     }
     tag.push('"');
     tag
-}
-
-fn compress_file_blocking(path: &Path, encoding: EncodingType) -> std::io::Result<(Bytes, String)> {
-    // The size thresholds bound this allocation. Hash the exact encoded bytes,
-    // so compression settings and encoder upgrades cannot reuse a stale tag.
-    let input = std::fs::read(path)?;
-    let bytes = match encoding {
-        EncodingType::Gzip { level } => encode_gzip(&input, level)?,
-        EncodingType::Br {
-            buffer_size,
-            quality,
-            lgwindow,
-        } => encode_brotli(&input, buffer_size, quality, lgwindow)?,
-        EncodingType::Zstd { level } => encode_zstd(&input, level)?,
-        _ => {
-            return Err(std::io::Error::other(
-                "expected a compressed representation",
-            ));
-        }
-    };
-    let tag = rep_etag(
-        &digest_etag(&Sha256::digest(&bytes)),
-        Some(encoding.as_str()),
-    );
-    Ok((bytes, tag))
-}
-
-async fn compress_file_async(
-    path: &Path,
-    encoding: EncodingType,
-) -> std::io::Result<(Bytes, String)> {
-    #[cfg(feature = "rt-tokio")]
-    {
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || compress_file_blocking(&path, encoding))
-            .await
-            .map_err(std::io::Error::other)?
-    }
-    #[cfg(not(feature = "rt-tokio"))]
-    compress_file_blocking(path, encoding)
-}
-
-fn apply_compressed_headers(
-    headers: &mut HeaderMap,
-    file_info: &FileInfo,
-    encoding_name: &str,
-    disable_content_length: bool,
-    etag: &str,
-    size: usize,
-) -> std::io::Result<()> {
-    if !disable_content_length {
-        headers.insert(
-            header::CONTENT_LENGTH,
-            HeaderValue::from_str(&size.to_string()).map_err(std::io::Error::other)?,
-        );
-    }
-    headers.extend([
-        (
-            header::CONTENT_ENCODING,
-            HeaderValue::from_str(encoding_name).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::CONTENT_TYPE,
-            HeaderValue::from_str(&file_info.mime_type).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::ETAG,
-            HeaderValue::from_str(etag).map_err(std::io::Error::other)?,
-        ),
-        (
-            header::LAST_MODIFIED,
-            HeaderValue::from_str(&file_info.last_modified_str).map_err(std::io::Error::other)?,
-        ),
-    ]);
-    Ok(())
-}
-
-fn get_file_info(path: &Path, meta: Metadata, cache: &FileCache) -> std::io::Result<FileInfo> {
-    let key = path.to_string_lossy().to_string();
-    // Clone before inserting: retaining a DashMap read guard here can deadlock.
-    let previous = cache.get(&key).map(|entry| entry.clone());
-    let info = generate_file_info(path, meta, previous.as_ref())?;
-    cache.insert(key, info.clone());
-    Ok(info)
-}
-
-async fn get_file_info_async(
-    path: &Path,
-    meta: Metadata,
-    cache: &FileCache,
-) -> std::io::Result<FileInfo> {
-    #[cfg(feature = "rt-tokio")]
-    {
-        let key = path.to_string_lossy().to_string();
-        let previous = cache.get(&key).map(|entry| entry.clone());
-        let path = path.to_owned();
-        let info =
-            tokio::task::spawn_blocking(move || generate_file_info(&path, meta, previous.as_ref()))
-                .await
-                .map_err(std::io::Error::other)??;
-        cache.insert(key, info.clone());
-        Ok(info)
-    }
-    #[cfg(not(feature = "rt-tokio"))]
-    get_file_info(path, meta, cache)
-}
-
-fn load_file_version(
-    path: &Path,
-    meta: Metadata,
-    previous: Option<&FileVersion>,
-) -> std::io::Result<FileVersion> {
-    let stamp = FileStamp::from_metadata(&meta)?;
-    if let Some(previous) = previous
-        && previous.stamp.can_reuse(&stamp)
-    {
-        return Ok(previous.clone());
-    }
-
-    // Hash through a bounded buffer, not an allocation the size of a pak file.
-    // Retry if a publisher changes/replaces the file while it is being hashed.
-    // As with streaming, published assets should be replaced atomically instead
-    // of being rewritten in place during active transfers.
-    for _ in 0..3 {
-        let mut file = std::fs::File::open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(std::io::Error::other("expected a regular file"));
-        }
-        let before = FileStamp::from_metadata(&meta)?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0u8; 64 * 1024];
-        let mut size = 0u64;
-        loop {
-            let count = match file.read(&mut buffer) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
-            size += count as u64;
-        }
-        let after = FileStamp::from_metadata(&file.metadata()?)?;
-        let current = FileStamp::from_metadata(&std::fs::metadata(path)?)?;
-        if before == after && after == current && size == after.size {
-            return Ok(FileVersion {
-                path: path.to_owned(),
-                stamp: after,
-                etag: digest_etag(&digest.finalize()),
-            });
-        }
-    }
-    Err(std::io::Error::other(
-        "file changed while generating its ETag",
-    ))
-}
-
-fn load_sidecar(
-    path: PathBuf,
-    previous: Option<&FileVersion>,
-) -> std::io::Result<Option<FileVersion>> {
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => load_file_version(&path, meta, previous).map(Some),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn generate_file_info(
-    path: &Path,
-    meta: Metadata,
-    previous: Option<&FileInfo>,
-) -> std::io::Result<FileInfo> {
-    let original = load_file_version(path, meta, previous.map(|info| &info.original))?;
-    let last_modified_str = httpdate::HttpDate::from(original.stamp.modified).to_string();
-    let (mut gz_info, mut br_info, mut zstd_info) = (None, None, None);
-    // Sidecars have independent lifetimes: probe them even when the source did
-    // not change, and hash their own bytes rather than decorating the source tag.
-    if let (Some(parent), Some(stem)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) {
-        gz_info = load_sidecar(
-            parent.join("gz").join(format!("{stem}.gz")),
-            previous.and_then(|i| i.gz_info.as_ref()),
-        )?;
-        br_info = load_sidecar(
-            parent.join("br").join(format!("{stem}.br")),
-            previous.and_then(|i| i.br_info.as_ref()),
-        )?;
-        zstd_info = load_sidecar(
-            parent.join("zstd").join(format!("{stem}.zstd")),
-            previous.and_then(|i| i.zstd_info.as_ref()),
-        )?;
-    }
-    Ok(FileInfo {
-        original,
-        mime_type: mime_for_path(path).to_string(),
-        last_modified_str,
-        gz_info,
-        br_info,
-        zstd_info,
-    })
 }
 
 fn mime_for_path(path: &Path) -> Mime {
@@ -1736,8 +1949,11 @@ pub fn encode_gzip<T: AsRef<[u8]>>(input: T, level: u32) -> std::io::Result<Byte
 }
 
 // Use the selected runtime's file I/O rather than mmap on its networking thread.
-#[cfg(feature = "net-h2-server")]
-struct H2FileReader {
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+struct AsyncFileReader {
     #[cfg(feature = "rt-tokio")]
     file: tokio::fs::File,
     #[cfg(all(not(feature = "rt-tokio"), feature = "rt-glommio", target_os = "linux"))]
@@ -1747,9 +1963,19 @@ struct H2FileReader {
     file_len: u64,
 }
 
-#[cfg(feature = "net-h2-server")]
-impl H2FileReader {
-    async fn open(path: &Path, start: u64, end: u64) -> std::io::Result<Self> {
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+impl AsyncFileReader {
+    // Open `start..end` of `path`. With `expected`, fail unless the opened file
+    // is still that version, so its bytes match the ETag already chosen.
+    async fn open(
+        path: &Path,
+        start: u64,
+        end: u64,
+        expected: Option<&FileStamp>,
+    ) -> std::io::Result<Self> {
         if start > end {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1760,7 +1986,11 @@ impl H2FileReader {
         {
             use tokio::io::AsyncSeekExt;
             let mut file = tokio::fs::File::open(path).await?;
-            let file_len = file.metadata().await?.len();
+            let meta = file.metadata().await?;
+            if let Some(expected) = expected {
+                ensure_unchanged(&meta, expected, path)?;
+            }
+            let file_len = meta.len();
             Self::validate_extent(end, file_len)?;
             file.seek(std::io::SeekFrom::Start(start)).await?;
             Ok(Self { file, file_len })
@@ -1769,6 +1999,15 @@ impl H2FileReader {
         {
             let file = glommio::io::BufferedFile::open(path).await?;
             let file_len = file.file_size().await?;
+            if let Some(expected) = expected {
+                // Stat the path after opening it. A rename at any point before
+                // the stat changes what the path names, so a replaced file fails
+                // here instead of being sent under the old ETag.
+                if file_len != expected.size {
+                    return Err(file_changed(path));
+                }
+                ensure_unchanged(&std::fs::metadata(path)?, expected, path)?;
+            }
             Self::validate_extent(end, file_len)?;
             Ok(Self {
                 file,
@@ -1778,10 +2017,10 @@ impl H2FileReader {
         }
         #[cfg(not(any(feature = "rt-tokio", all(feature = "rt-glommio", target_os = "linux"))))]
         {
-            let _ = path;
+            let _ = (path, expected);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "HTTP/2 file I/O requires an async runtime",
+                "async file I/O requires an async runtime",
             ))
         }
     }
@@ -1825,10 +2064,43 @@ impl H2FileReader {
             let _ = size;
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "HTTP/2 file I/O requires an async runtime",
+                "async file I/O requires an async runtime",
             ))
         }
     }
+}
+
+// Read `remaining` bytes in chunks and hand each to `send`, flagging the last.
+// A short file fails before the last chunk, so the body is never ended early.
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+async fn pump_file(
+    reader: &mut AsyncFileReader,
+    mut remaining: u64,
+    chunk_size: usize,
+    mut send: impl AsyncFnMut(Bytes, bool) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let chunk_size = if chunk_size == 0 {
+        64 * 1024
+    } else {
+        chunk_size as u64
+    };
+    while remaining > 0 {
+        let size = remaining.min(chunk_size);
+        let chunk = reader
+            .read_exact_bytes(usize::try_from(size).map_err(std::io::Error::other)?)
+            .await?;
+        remaining -= size;
+        send(chunk, remaining == 0).await?;
+
+        #[cfg(feature = "rt-tokio")]
+        tokio::task::yield_now().await;
+        #[cfg(all(not(feature = "rt-tokio"), feature = "rt-glommio", target_os = "linux"))]
+        glommio::yield_if_needed().await;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "net-h2-server")]
@@ -1840,7 +2112,7 @@ pub async fn serve_h2_streaming<S: Session>(
     end: u64,
     chunk_size: usize,
 ) -> std::io::Result<()> {
-    let file = H2FileReader::open(file_path, start, end).await?;
+    let file = AsyncFileReader::open(file_path, start, end, None).await?;
     let mut headers = HeaderMap::new();
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if status == StatusCode::PARTIAL_CONTENT && start < end {
@@ -1858,7 +2130,7 @@ pub async fn serve_h2_streaming<S: Session>(
 async fn send_h2_file<S: Session>(
     session: &mut S,
     status: StatusCode,
-    mut file: H2FileReader,
+    mut file: AsyncFileReader,
     mut remaining: u64,
     chunk_size: usize,
 ) -> std::io::Result<()> {
@@ -1929,6 +2201,26 @@ async fn send_h2_file<S: Session>(
     result
 }
 
+// Send `len` bytes of an open file as the H3 body, after the head was sent.
+// H3 sends no Content-Length, so only the FIN marks a complete body: a short
+// read returns an error before the last chunk, and the session then resets the
+// stream instead of finishing it.
+#[cfg(all(feature = "net-h3-server", target_os = "linux"))]
+async fn send_h3_body<S: Session>(
+    session: &mut S,
+    reader: &mut AsyncFileReader,
+    len: u64,
+    chunk_size: usize,
+) -> std::io::Result<()> {
+    if len == 0 {
+        return session.send_h3_data(Bytes::new(), true).await;
+    }
+    pump_file(reader, len, chunk_size, async |chunk: Bytes, last: bool| {
+        session.send_h3_data(chunk, last).await
+    })
+    .await
+}
+
 #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
 pub async fn serve_h3_streaming<S: Session>(
     session: &mut S,
@@ -1938,76 +2230,21 @@ pub async fn serve_h3_streaming<S: Session>(
     end: u64,
     chunk_size: usize,
 ) -> std::io::Result<()> {
-    use bytes::Bytes;
-    use http::header;
-    use std::io::{Seek, SeekFrom};
-
-    let chunk_size = if chunk_size == 0 {
-        64 * 1024
-    } else {
-        chunk_size
-    };
-
-    // Open file and compute range (same validations as H2 path). Read it in
-    // bounded chunks: a mapping faults with SIGBUS if the file shrinks mid-send.
-    let mut file = std::fs::File::open(file_path)?;
-    let file_len = file.metadata()?.len();
-
-    if start >= file_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("range start {} beyond EOF {}", start, file_len),
-        ));
-    }
-
-    let end_excl = end.min(file_len).max(start);
-    let total = end_excl - start;
-    file.seek(SeekFrom::Start(start))?;
-
-    // Standard headers
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        header::ACCEPT_RANGES,
-        http::HeaderValue::from_static("bytes"),
-    );
-
-    if status == http::StatusCode::PARTIAL_CONTENT && total > 0 {
-        let end_inclusive = end_excl - 1;
-        let cr = format!("bytes {}-{}/{}", start, end_inclusive, file_len);
+    // Fail unless the file still holds the whole extent. Clamping it would end
+    // a short body with a clean FIN, which a client takes as complete.
+    let mut reader = AsyncFileReader::open(file_path, start, end, None).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == StatusCode::PARTIAL_CONTENT && start < end {
         headers.insert(
             header::CONTENT_RANGE,
-            http::HeaderValue::from_str(&cr).map_err(std::io::Error::other)?,
+            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end - 1, reader.file_len))
+                .map_err(std::io::Error::other)?,
         );
     }
-
-    // Apply head, then start streaming (no body yet)
     session.status_code(status).headers(&headers)?;
     session.start_h3_streaming().await?;
-
-    // Empty body send FIN ASAP
-    if total == 0 {
-        return session.send_h3_data(Bytes::new(), true).await;
-    }
-
-    // Sending chunks
-    let mut remaining = total;
-    while remaining > 0 {
-        let to_send = remaining.min(chunk_size as u64) as usize;
-        let mut chunk = vec![0; to_send];
-        file.read_exact(&mut chunk)?;
-        remaining -= to_send as u64;
-        session
-            .send_h3_data(Bytes::from(chunk), remaining == 0)
-            .await?;
-
-        #[cfg(all(feature = "rt-glommio", not(feature = "rt-tokio"), target_os = "linux"))]
-        glommio::yield_if_needed().await;
-
-        #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))]
-        tokio::task::yield_now().await;
-    }
-
-    Ok(())
+    send_h3_body(session, &mut reader, end - start, chunk_size).await
 }
 
 #[cfg(test)]

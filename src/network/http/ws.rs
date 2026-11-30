@@ -102,6 +102,31 @@ pub(crate) fn is_h1_ws_upgrade(method: &http::Method, headers: &HeaderMap) -> bo
     upgrade_ok && conn_ok && key_ok && ver_ok
 }
 
+/// The `Sec-WebSocket-Protocol` value to send back: the first subprotocol the
+/// client offered, or `None` if it offered none.
+///
+/// A browser fails the handshake unless the response names exactly one of the
+/// offered protocols, so the whole list must never be echoed. An offer that is
+/// not a valid token is not echoed either.
+pub(crate) fn select_subprotocol(headers: &HeaderMap) -> Option<http::HeaderValue> {
+    let first = headers
+        .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find(|token| !token.is_empty())?;
+    if !first.bytes().all(is_token_char) {
+        return None;
+    }
+    http::HeaderValue::from_str(first).ok()
+}
+
+/// RFC 9110 `tchar`.
+fn is_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
 /// Try to parse one client-to-server WS frame from `buf`.
 /// If incomplete, returns Ok(None). Protocol errors are terminal: the caller
 /// must close the connection without processing any further frames.
@@ -468,8 +493,27 @@ pub async fn ws_read_from_io<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    ws_read_frame(io, scratch, max_frame, None).await
+}
+
+/// Like [`ws_read_from_io`], but once part of a frame is buffered the rest
+/// must arrive within `partial_timeout` (Tokio timer). Waiting between frames
+/// is not limited: an idle WebSocket stays open.
+#[cfg(feature = "net-h2-server")]
+pub(crate) async fn ws_read_frame<R>(
+    io: &mut R,
+    scratch: &mut BytesMut,
+    max_frame: usize,
+    partial_timeout: Option<std::time::Duration>,
+) -> io::Result<(OpCode, Bytes, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt;
 
+    // Set once part of a frame is buffered: the whole rest of that frame must
+    // arrive by then, however it is split up.
+    let mut deadline = None;
     loop {
         if let Some(frame) = try_parse_frame(scratch, max_frame)? {
             return Ok((frame.op, frame.payload, frame.fin));
@@ -477,7 +521,17 @@ where
 
         // Pull more bytes (reuse a stack buffer, no heap vec allocation per read)
         let mut tmp = [0u8; 8 * 1024];
-        let n = io.read(&mut tmp).await?;
+        let n = match partial_timeout {
+            Some(limit) if !scratch.is_empty() => {
+                let deadline = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + limit);
+                tokio::time::timeout_at(deadline, io.read(&mut tmp))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "WebSocket frame stalled")
+                    })??
+            }
+            _ => io.read(&mut tmp).await?,
+        };
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ws eof"));
         }

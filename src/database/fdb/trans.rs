@@ -270,6 +270,27 @@ impl std::fmt::Display for FDBError {
 
 impl std::error::Error for FDBError {}
 
+/// The FDB error code carried by `error`, if it came from FoundationDB.
+pub fn fdb_error_code(error: &std::io::Error) -> Option<i32> {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<FDBError>())
+        .map(|e| e.code)
+}
+
+/// The value of a ready `get` future; `None` when the key is absent.
+fn optional_value(fut: &FDBFuture) -> std::io::Result<Option<Vec<u8>>> {
+    let code = fut.get_error_code();
+    if code != 0 {
+        return Err(fdb_err(code));
+    }
+    match fut.get_value() {
+        Ok(v) => Ok(Some(v.to_vec())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 #[inline]
 pub(crate) fn fdb_err(code: i32) -> std::io::Error {
     let cstr = unsafe { foundationdb_sys::fdb_get_error(code) };
@@ -357,15 +378,66 @@ impl FDBTransaction {
         snapshot: bool,
     ) -> std::io::Result<Option<Vec<u8>>> {
         let fut = self.get(key, snapshot)?;
-        fut.block_until_ready();
-        let code = fut.get_error_code();
-        if code != 0 {
-            return Err(fdb_err(code));
+        fut.wait();
+        optional_value(&fut)
+    }
+
+    /// Read several keys with every read in flight at once, so the batch costs
+    /// about one round trip instead of one per key. Values come back in key
+    /// order. Errors must retry the entire transaction.
+    pub fn get_many_blocking<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        snapshot: bool,
+    ) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+        let futs = keys
+            .iter()
+            .map(|key| self.get(key.as_ref(), snapshot))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        futs.iter()
+            .map(|fut| {
+                fut.wait();
+                optional_value(fut)
+            })
+            .collect()
+    }
+
+    /// Add a read conflict on `key` alone, as a non-snapshot read of it would.
+    /// The commit then fails with `not_committed` if another transaction
+    /// changed `key` after this transaction's read version.
+    pub fn add_read_conflict_key(&self, key: &[u8]) -> std::io::Result<()> {
+        let mut end = Vec::with_capacity(key.len() + 1);
+        end.extend_from_slice(key);
+        end.push(0);
+        self.add_read_conflict_range(key, &end)
+    }
+
+    /// Add a read conflict on `[begin, end)`.
+    pub fn add_read_conflict_range(&self, begin: &[u8], end: &[u8]) -> std::io::Result<()> {
+        let rc = unsafe {
+            foundationdb_sys::fdb_transaction_add_conflict_range(
+                self.trs,
+                begin.as_ptr(),
+                begin.len() as i32,
+                end.as_ptr(),
+                end.len() as i32,
+                foundationdb_sys::FDBConflictRangeType_FDB_CONFLICT_RANGE_TYPE_READ,
+            )
+        };
+        if rc != 0 {
+            return Err(fdb_err(rc));
         }
-        match fut.get_value() {
-            Ok(v) => Ok(Some(v.to_vec())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        Ok(())
+    }
+
+    /// Prepare the next attempt after `error`. An FDB error goes through
+    /// `on_error`, which resets the transaction and backs off when the error is
+    /// retryable and the retry limit and timeout allow it; the caller then
+    /// replays the whole transaction. Any other error is returned as is.
+    pub fn retry_or_fail_blocking(&self, error: std::io::Error) -> std::io::Result<()> {
+        match fdb_error_code(&error) {
+            Some(code) => self.on_error_blocking(code),
+            None => Err(error),
         }
     }
 
@@ -448,7 +520,7 @@ impl FDBTransaction {
     #[inline]
     pub fn get_range_blocking<'a>(&self, range: &FDBRange<'a>) -> std::io::Result<FDBRangeResult> {
         let fut = self.get_range(range)?;
-        fut.block_until_ready();
+        fut.wait();
         Self::parse_range_result(&fut)
     }
 
@@ -512,7 +584,7 @@ impl FDBTransaction {
     #[inline]
     pub fn commit_blocking(&self) -> std::io::Result<()> {
         let fut = self.commit()?;
-        fut.block_until_ready();
+        fut.wait();
         let code = fut.get_error_code();
         if code != 0 {
             return Err(fdb_err(code));
@@ -535,7 +607,7 @@ impl FDBTransaction {
     fn on_error_blocking(&self, code: i32) -> std::io::Result<()> {
         let fut =
             unsafe { FDBFuture::new(foundationdb_sys::fdb_transaction_on_error(self.trs, code)) }?;
-        fut.block_until_ready();
+        fut.wait();
         let rc = fut.get_error_code();
         if rc != 0 {
             return Err(fdb_err(rc));
@@ -555,15 +627,27 @@ impl FDBTransaction {
     ) -> std::io::Result<Option<Vec<u8>>> {
         let fut = self.get(key, snapshot)?;
         fut.ready().await;
-        let code = fut.get_error_code();
-        if code != 0 {
-            return Err(fdb_err(code));
+        optional_value(&fut)
+    }
+
+    /// Read several keys with every read in flight at once, so the batch costs
+    /// about one round trip instead of one per key. Values come back in key
+    /// order. Errors must retry the entire transaction.
+    pub async fn get_many_async<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        snapshot: bool,
+    ) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+        let futs = keys
+            .iter()
+            .map(|key| self.get(key.as_ref(), snapshot))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut values = Vec::with_capacity(futs.len());
+        for fut in &futs {
+            fut.ready().await;
+            values.push(optional_value(fut)?);
         }
-        match fut.get_value() {
-            Ok(v) => Ok(Some(v.to_vec())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(values)
     }
 
     /// Async range read (single batch).
@@ -605,6 +689,17 @@ impl FDBTransaction {
         }
         Ok(())
     }
+
+    /// Prepare the next attempt after `error`. An FDB error goes through
+    /// `on_error`, which resets the transaction and backs off when the error is
+    /// retryable and the retry limit and timeout allow it; the caller then
+    /// replays the whole transaction. Any other error is returned as is.
+    pub async fn retry_or_fail_async(&self, error: std::io::Error) -> std::io::Result<()> {
+        match fdb_error_code(&error) {
+            Some(code) => self.on_error_async(code).await,
+            None => Err(error),
+        }
+    }
 }
 
 impl Drop for FDBTransaction {
@@ -615,6 +710,9 @@ impl Drop for FDBTransaction {
     }
 }
 
+/// Run `f` in a transaction and commit it, replaying both after a retryable
+/// error. The database's retry limit and timeout (see `FDBOptions`) bound the
+/// retries; a `may` coroutine parks instead of blocking its worker thread.
 #[inline]
 pub fn run<R, F>(db: &FDB, mut f: F) -> std::io::Result<R>
 where
@@ -627,11 +725,8 @@ where
         let outcome = match f(&trx) {
             Ok(outcome) => outcome,
             Err(error) => {
-                if let Some(fdb) = error.get_ref().and_then(|e| e.downcast_ref::<FDBError>()) {
-                    trx.on_error_blocking(fdb.code)?;
-                    continue;
-                }
-                return Err(error);
+                trx.retry_or_fail_blocking(error)?;
+                continue;
             }
         };
         let out = match outcome {
@@ -644,7 +739,7 @@ where
 
         // commit
         let fut = trx.commit()?;
-        fut.block_until_ready();
+        fut.wait();
         let code = fut.get_error_code();
 
         if code == 0 {

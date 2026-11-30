@@ -2,20 +2,23 @@ use crossbeam::queue::ArrayQueue;
 use std::{cell::UnsafeCell, fmt, num::NonZeroU64, sync::Arc};
 
 #[cfg(feature = "rt-tokio")]
-use tokio::{sync::Notify, time};
+use tokio::{sync::Semaphore, time};
 
 #[cfg(feature = "rt-may")]
 use may::coroutine;
 
 /// Your FDB handle type (adapt the path to your project)
-use crate::database::fdb::db::FDB;
+use crate::database::fdb::db::{FDB, FDBOptions};
 
 /// Internal storage: fixed slots + free-list of indices
 struct PoolInner<T> {
     slots: Box<[UnsafeCell<T>]>,
     freelist: ArrayQueue<usize>,
+    /// One permit per free slot. Async waiters queue on it, so every returned
+    /// slot reaches a waiter; a waiter cannot miss a release that happens
+    /// between its failed check and its wait.
     #[cfg(feature = "rt-tokio")]
-    notify: Notify, // wake async waiters
+    permits: Semaphore,
 }
 
 // SAFETY: sending the pool to another thread moves the owned `T`s, so `T: Send`.
@@ -50,12 +53,13 @@ impl<'a, T> std::ops::DerefMut for Loan<'a, T> {
 }
 impl<'a, T> Drop for Loan<'a, T> {
     fn drop(&mut self) {
-        // Return index to freelist and notify any waiters. The queue holds
-        // every slot index, so this cannot overflow.
+        // Return the index before its permit, so a waiter holding a permit
+        // always finds a free index. The queue holds every slot index, so this
+        // cannot overflow.
         let _ = self.inner.freelist.push(self.idx);
 
         #[cfg(feature = "rt-tokio")]
-        self.inner.notify.notify_one();
+        self.inner.permits.add_permits(1);
     }
 }
 
@@ -108,7 +112,7 @@ impl<T> Pool<T> {
                 slots,
                 freelist,
                 #[cfg(feature = "rt-tokio")]
-                notify: Notify::new(),
+                permits: Semaphore::new(n),
             }),
         })
     }
@@ -116,10 +120,24 @@ impl<T> Pool<T> {
     /// Try to acquire immediately (non-blocking). Returns `None` if empty.
     #[inline]
     fn try_acquire(&self) -> Option<Loan<'_, T>> {
-        self.inner.freelist.pop().map(|idx| Loan {
+        #[cfg(feature = "rt-tokio")]
+        self.inner.permits.try_acquire().ok()?.forget();
+        self.pop_slot()
+    }
+
+    /// Take a free index for a caller that already holds its permit.
+    fn pop_slot(&self) -> Option<Loan<'_, T>> {
+        let loan = self.inner.freelist.pop().map(|idx| Loan {
             inner: &self.inner,
             idx,
-        })
+        });
+        // Unreachable while permits never exceed free indices; give the permit
+        // back rather than leak a slot.
+        #[cfg(feature = "rt-tokio")]
+        if loan.is_none() {
+            self.inner.permits.add_permits(1);
+        }
+        loan
     }
 
     /// Blocking acquire with timeout
@@ -151,32 +169,46 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Async acquire with timeout (using Notify)
+    /// Async acquire with timeout. Waiters are served in FIFO order.
     #[cfg(feature = "rt-tokio")]
     async fn acquire(&self, timeout: std::time::Duration) -> std::io::Result<Loan<'_, T>> {
-        // Fast path
+        // Fast path, without arming a timer.
         if let Some(loan) = self.try_acquire() {
             return Ok(loan);
         }
 
-        // Wait loop with Notify
-        let fut = async {
-            loop {
-                // wait until someone returns an index
-                self.inner.notify.notified().await;
-                if let Some(loan) = self.try_acquire() {
-                    return Ok(loan);
-                }
-                // spurious wake or contention: loop again
+        match time::timeout(timeout, self.inner.permits.acquire()).await {
+            Ok(Ok(permit)) => permit.forget(),
+            Ok(Err(_closed)) => return Err(std::io::Error::other("FDB pool is closed")),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "FDB pool acquire (tokio) got timed out",
+                ));
             }
-        };
+        }
+        self.pop_slot()
+            .ok_or_else(|| std::io::Error::other("FDB pool free list lost a slot"))
+    }
 
-        match time::timeout(timeout, fut).await {
-            Ok(res) => res,
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "FDB pool acquire (tokio) got timed out",
-            )),
+    /// Async acquire with timeout for glommio, which has no tokio timer:
+    /// poll the free list with a short cooperative backoff.
+    #[cfg(all(feature = "rt-glommio", target_os = "linux"))]
+    async fn acquire_glommio(&self, timeout: std::time::Duration) -> std::io::Result<Loan<'_, T>> {
+        let start = std::time::Instant::now();
+        let mut backoff = std::time::Duration::from_micros(50);
+        loop {
+            if let Some(loan) = self.try_acquire() {
+                return Ok(loan);
+            }
+            if start.elapsed() >= timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "FDB pool acquire (glommio) got timed out",
+                ));
+            }
+            glommio::timer::sleep(backoff).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_millis(2));
         }
     }
 }
@@ -188,11 +220,21 @@ pub struct FDBPool {
 }
 
 impl FDBPool {
-    /// Build an FDB pool by opening `pool_size` FDB handles up-front.
+    /// Build an FDB pool by opening `pool_size` FDB handles up-front, with the
+    /// default transaction timeout and retry limit (see [`FDBOptions`]).
     pub fn new(cluster_path: String, pool_size: NonZeroU64) -> std::io::Result<Self> {
+        Self::with_options(cluster_path, pool_size, FDBOptions::default())
+    }
+
+    /// Build an FDB pool whose handles create transactions with `options`.
+    pub fn with_options(
+        cluster_path: String,
+        pool_size: NonZeroU64,
+        options: FDBOptions,
+    ) -> std::io::Result<Self> {
         let pool = Pool::new_with(pool_size, |_i| {
             // Open one FDB handle per slot
-            FDB::new(&cluster_path)
+            FDB::with_options(&cluster_path, &options)
         })?;
         Ok(Self { pool })
     }
@@ -212,6 +254,15 @@ impl FDBPool {
     #[cfg(feature = "rt-tokio")]
     pub async fn loan(&self, timeout: std::time::Duration) -> std::io::Result<Loan<'_, FDB>> {
         self.pool.acquire(timeout).await
+    }
+
+    /// async loan with timeout on a glommio executor
+    #[cfg(all(feature = "rt-glommio", target_os = "linux"))]
+    pub async fn loan_glommio(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Loan<'_, FDB>> {
+        self.pool.acquire_glommio(timeout).await
     }
 
     /// loan fdb connection (immutable)
