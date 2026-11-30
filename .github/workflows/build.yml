@@ -207,7 +207,7 @@ jobs:
 
   apple:
     name: Apple (macOS & iOS)
-    runs-on: macos-14
+    runs-on: macos-26
 
     steps:
       - uses: actions/checkout@v7
