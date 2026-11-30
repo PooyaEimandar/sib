@@ -8,7 +8,7 @@ use reqwest::{
     blocking::Client,
     header::{COOKIE, HeaderMap, HeaderValue, SET_COOKIE},
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 struct RlEchoFactory {
     user_rl: Arc<UserLimiter>,
@@ -300,8 +300,11 @@ fn sync_429_has_correct_content_length() {
     let mut session = new_session(&mut stream, &peer, &mut req, &mut rsp)
         .unwrap()
         .unwrap();
-    RateLimitedService::<()>::stamp_429_h1(&mut session, Some(Duration::from_millis(1500)))
-        .unwrap();
+    RateLimitedService::<()>::stamp_429_h1(
+        &mut session,
+        Some(std::time::Duration::from_millis(1500)),
+    )
+    .unwrap();
     drop(session);
     let wire = stream.into_inner();
     assert_429_framing(&wire);
@@ -329,9 +332,12 @@ async fn async_429_has_correct_content_length() {
         false,
         false,
     );
-    RateLimitedService::<()>::stamp_429_async(&mut session, Some(Duration::from_secs(3)))
-        .await
-        .unwrap();
+    RateLimitedService::<()>::stamp_429_async(
+        &mut session,
+        Some(std::time::Duration::from_secs(3)),
+    )
+    .await
+    .unwrap();
     drop(session);
     drop(stream);
     let mut wire = Vec::new();
