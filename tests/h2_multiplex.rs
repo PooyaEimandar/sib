@@ -7,8 +7,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_macros)]
 
 use async_trait::async_trait;
-#[cfg(feature = "net-h1-server")]
-use sib::network::http::session::HService;
 use sib::network::http::{
     server::{H2Config, HFactory},
     session::{HAsyncService, Session},
@@ -28,16 +26,11 @@ struct CountingService {
     max_in_flight: Arc<AtomicUsize>,
 }
 
+/// The factory's sync service; the H2 server never runs it, so it needs no
+/// `HService` impl.
 #[derive(Clone, Copy)]
 #[cfg(feature = "net-h1-server")]
 struct UnusedSyncService;
-
-#[cfg(feature = "net-h1-server")]
-impl HService for UnusedSyncService {
-    fn call<S: Session>(&self, _session: &mut S) -> std::io::Result<()> {
-        Err(std::io::Error::other("unused sync service in H2 test"))
-    }
-}
 
 #[derive(Clone, Copy)]
 #[cfg(feature = "net-wt-server")]
@@ -55,8 +48,8 @@ impl sib::network::http::wt::WtService for UnusedWtService {
 }
 
 #[async_trait(?Send)]
-impl HAsyncService for CountingService {
-    async fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl<S: Session> HAsyncService<S> for CountingService {
+    async fn call(&self, session: &mut S) -> std::io::Result<()> {
         let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(current, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(250)).await;

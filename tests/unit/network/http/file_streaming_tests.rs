@@ -1,5 +1,8 @@
 use super::*;
-use crate::network::http::{h1_session_async::H1SessionAsync, session::Session};
+use crate::network::http::{
+    h1_session_async::H1SessionAsync,
+    session::{H1Streaming, H1StreamingAsync, Session},
+};
 use std::{
     io,
     pin::Pin,
@@ -332,8 +335,8 @@ async fn aborted_streams_close_keep_alive_without_an_extra_response() {
 
     struct AbortedFile(Arc<AtomicUsize>);
     #[async_trait::async_trait(?Send)]
-    impl HAsyncService for AbortedFile {
-        async fn call<S: Session>(&self, session: &mut S) -> io::Result<()> {
+    impl<S: H1StreamingAsync> HAsyncService<S> for AbortedFile {
+        async fn call(&self, session: &mut S) -> io::Result<()> {
             self.0.fetch_add(1, Ordering::Relaxed);
             session
                 .status_code(StatusCode::PARTIAL_CONTENT)

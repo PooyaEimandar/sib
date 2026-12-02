@@ -1,4 +1,10 @@
+#[cfg(all(feature = "net-h3-server", target_os = "linux"))]
+use crate::network::http::session::H3Streaming;
 use crate::network::http::session::Session;
+#[cfg(feature = "net-h1-server")]
+use crate::network::http::session::{BlockingSession, H1Streaming};
+#[cfg(feature = "net-h2-server")]
+use crate::network::http::session::{H1StreamingAsync, H2Streaming};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -13,9 +19,9 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
-use tracing::error;
+use tracing::{debug, error};
 
 macro_rules! get_error_headers {
     ($close:expr) => {{
@@ -160,6 +166,7 @@ struct CacheLimits {
     max_compressed_bytes: usize,
     max_hashed_file_size: u64,
     max_concurrent_compressions: usize,
+    send_idle_timeout: Duration,
 }
 
 struct CacheInner {
@@ -220,6 +227,8 @@ impl FileCache {
     pub const DEFAULT_MAX_ENTRIES: usize = 4096;
     pub const DEFAULT_MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
     pub const DEFAULT_MAX_HASHED_FILE_SIZE: u64 = 8 * 1024 * 1024;
+    /// See [`FileCache::with_send_idle_timeout`].
+    pub const DEFAULT_SEND_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     pub fn new() -> Self {
         Self::with_capacity(0)
@@ -234,6 +243,7 @@ impl FileCache {
                 max_hashed_file_size: Self::DEFAULT_MAX_HASHED_FILE_SIZE,
                 max_concurrent_compressions: std::thread::available_parallelism()
                     .map_or(1, |n| n.get()),
+                send_idle_timeout: Self::DEFAULT_SEND_IDLE_TIMEOUT,
             },
             capacity,
         )
@@ -290,6 +300,16 @@ impl FileCache {
         self.with_limit(|limits| limits.max_concurrent_compressions = max.max(1))
     }
 
+    /// Reset an HTTP/2 file stream whose peer grants no send window for
+    /// `timeout` (default 60 seconds). Each stalled stream holds a file
+    /// descriptor, a read buffer and a task until then. A paused media player
+    /// stops reading and so stops granting window: raise this if such pauses
+    /// should outlive it (the player otherwise resumes with a new request),
+    /// and rely on the connection's own idle and keep-alive limits for dead peers.
+    pub fn with_send_idle_timeout(self, timeout: Duration) -> Self {
+        self.with_limit(|limits| limits.send_idle_timeout = timeout)
+    }
+
     /// The number of cached paths.
     pub fn len(&self) -> usize {
         self.inner.infos.len()
@@ -337,6 +357,32 @@ fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &DashMap<K, V>, key: K, value
     map.insert(key, value);
 }
 
+// The precompressed sidecars of `path`: `gz/<name>.gz`, `br/<name>.br` and
+// `zstd/<name>.zstd` next to it.
+fn sidecar_paths(path: &Path) -> Option<[PathBuf; 3]> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    Some([
+        parent.join("gz").join(format!("{name}.gz")),
+        parent.join("br").join(format!("{name}.br")),
+        parent.join("zstd").join(format!("{name}.zstd")),
+    ])
+}
+
+// Whether a stat of a sidecar matches what `CacheInner::sidecar` last found.
+#[cfg(feature = "net-h1-server")]
+fn sidecar_unchanged(path: &Path, previous: Option<&FileVersion>) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => previous.is_some_and(|previous| {
+            FileStamp::from_metadata(&meta).is_ok_and(|stamp| stamp == previous.stamp)
+        }),
+        Ok(_) => previous.is_none(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => previous.is_none(),
+        // Let `lookup` report the error.
+        Err(_) => false,
+    }
+}
+
 enum Lookup {
     Found(Arc<FileInfo>),
     Missing(std::io::Error),
@@ -349,6 +395,13 @@ impl CacheInner {
             Ok(meta) => meta,
             Err(e) => return Lookup::Missing(e),
         };
+        // A directory or device is not a file this server sends: answer 404.
+        if !meta.is_file() {
+            return Lookup::Missing(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not a regular file",
+            ));
+        }
         // Clone before inserting: retaining a DashMap read guard here can deadlock.
         let previous = self.infos.get(path).map(|entry| Arc::clone(entry.value()));
         match self.file_info(path, meta, previous.as_ref()) {
@@ -367,6 +420,44 @@ impl CacheInner {
         }
     }
 
+    // What `lookup` answers when it has nothing to hash or canonicalize: a
+    // 404 for a path that names no regular file, or the cached info when a
+    // stat of the file and its sidecars shows them all unchanged. `None` when
+    // `lookup` has (possibly slow) work to do.
+    #[cfg(feature = "net-h1-server")]
+    fn lookup_unchanged(&self, path: &Path) -> Option<Lookup> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => return Some(Lookup::Missing(e)),
+        };
+        if !meta.is_file() {
+            return Some(Lookup::Missing(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not a regular file",
+            )));
+        }
+        let previous = self
+            .infos
+            .get(path)
+            .map(|entry| Arc::clone(entry.value()))?;
+        if FileStamp::from_metadata(&meta).ok()? != previous.original.stamp {
+            return None;
+        }
+        let unchanged = match sidecar_paths(path) {
+            Some([gz, br, zstd]) => {
+                sidecar_unchanged(&gz, previous.gz_info.as_ref())
+                    && sidecar_unchanged(&br, previous.br_info.as_ref())
+                    && sidecar_unchanged(&zstd, previous.zstd_info.as_ref())
+            }
+            None => {
+                previous.gz_info.is_none()
+                    && previous.br_info.is_none()
+                    && previous.zstd_info.is_none()
+            }
+        };
+        unchanged.then_some(Lookup::Found(previous))
+    }
+
     fn file_info(
         &self,
         path: &Path,
@@ -378,21 +469,10 @@ impl CacheInner {
         let (mut gz_info, mut br_info, mut zstd_info) = (None, None, None);
         // Sidecars have independent lifetimes: probe them even when the source did
         // not change, and hash their own bytes rather than decorating the source tag.
-        if let (Some(parent), Some(name)) =
-            (path.parent(), path.file_name().and_then(|f| f.to_str()))
-        {
-            gz_info = self.sidecar(
-                parent.join("gz").join(format!("{name}.gz")),
-                old.and_then(|info| info.gz_info.as_ref()),
-            )?;
-            br_info = self.sidecar(
-                parent.join("br").join(format!("{name}.br")),
-                old.and_then(|info| info.br_info.as_ref()),
-            )?;
-            zstd_info = self.sidecar(
-                parent.join("zstd").join(format!("{name}.zstd")),
-                old.and_then(|info| info.zstd_info.as_ref()),
-            )?;
+        if let Some([gz, br, zstd]) = sidecar_paths(path) {
+            gz_info = self.sidecar(gz, old.and_then(|info| info.gz_info.as_ref()))?;
+            br_info = self.sidecar(br, old.and_then(|info| info.br_info.as_ref()))?;
+            zstd_info = self.sidecar(zstd, old.and_then(|info| info.zstd_info.as_ref()))?;
         }
         if let Some(previous) = previous
             && previous.original.same(&original)
@@ -715,14 +795,106 @@ enum Compression {
     Failed(std::io::Error),
 }
 
+// Slow file system and CPU work (canonicalize, hashing, whole-file
+// compression) of `serve_h1`, off the `may` worker threads: a worker blocked
+// here would stall every coroutine scheduled on it. Cheap `stat`s of an
+// unchanged file stay inline (see `lookup_now`). A small, fixed set of OS
+// threads runs the jobs; the coroutine waits on a `may` channel, which parks
+// only the coroutine. The queue is bounded: when it is full, or no thread
+// could be started, the job runs inline as before. Streaming reads of the
+// body stay inline: each is one bounded read, usually from the page cache.
+#[cfg(feature = "net-h1-server")]
+mod blocking {
+    use std::sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    };
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    const MAX_THREADS: usize = 16;
+    const QUEUED_JOBS_PER_THREAD: usize = 64;
+
+    fn pool() -> Option<&'static SyncSender<Job>> {
+        static POOL: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map_or(2, |n| n.get())
+                .clamp(2, MAX_THREADS);
+            let (tx, rx) = sync_channel::<Job>(threads * QUEUED_JOBS_PER_THREAD);
+            let rx = Arc::new(Mutex::new(rx));
+            let mut started = 0;
+            for index in 0..threads {
+                let rx = Arc::clone(&rx);
+                if std::thread::Builder::new()
+                    .name(format!("sib-file-io-{index}"))
+                    .spawn(move || worker(&rx))
+                    .is_ok()
+                {
+                    started += 1;
+                }
+            }
+            (started > 0).then_some(tx)
+        })
+        .as_ref()
+    }
+
+    fn worker(rx: &Mutex<Receiver<Job>>) {
+        loop {
+            // Hold the lock only to take a job, not while running it.
+            let job = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            let Ok(job) = job else {
+                return;
+            };
+            // A panicking job drops its result sender, which fails its caller;
+            // the thread keeps serving the others.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+
+    /// Run `f` on the file I/O threads and wait for it without blocking the
+    /// `may` worker. From a plain thread this simply blocks that thread. Fails
+    /// only if `f` panicked.
+    pub(super) fn run<R: Send + 'static>(
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> std::io::Result<R> {
+        let (tx, rx) = may::sync::mpsc::channel();
+        let job: Job = Box::new(move || {
+            let _ = tx.send(f());
+        });
+        match pool() {
+            Some(pool) => match pool.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => job(),
+            },
+            None => job(),
+        }
+        rx.recv()
+            .map_err(|_| std::io::Error::other("a file I/O job failed"))
+    }
+}
+
+// A few `stat`s answer most requests (a cache hit, or a missing file): run
+// them inline rather than queue them behind hashing and compression jobs.
+// Only a lookup that may hash or canonicalize goes to the file I/O threads.
+#[cfg(feature = "net-h1-server")]
+fn lookup_now(path: &Path, cache: &FileCache) -> Lookup {
+    if let Some(lookup) = cache.inner.lookup_unchanged(path) {
+        return lookup;
+    }
+    let (inner, path) = (Arc::clone(&cache.inner), path.to_owned());
+    blocking::run(move || inner.lookup(&path)).unwrap_or_else(Lookup::Invalid)
+}
+
 #[cfg(feature = "net-h1-server")]
 fn compress_now(cache: &FileCache, info: &FileInfo, key: CompressedKey) -> Compression {
     let Some(permit) = cache.inner.compression_permit() else {
         return Compression::Busy;
     };
-    match compress_into(&cache.inner, &info.original, key, permit) {
-        Ok(compressed) => Compression::Done(compressed),
-        Err(e) => Compression::Failed(e),
+    let (inner, source) = (Arc::clone(&cache.inner), info.original.clone());
+    match blocking::run(move || compress_into(&inner, &source, key, permit)) {
+        Ok(Ok(compressed)) => Compression::Done(compressed),
+        Ok(Err(e)) | Err(e) => Compression::Failed(e),
     }
 }
 
@@ -743,7 +915,16 @@ async fn compress_async(cache: &FileCache, info: &FileInfo, key: CompressedKey) 
             Err(e) => Err(std::io::Error::other(e)),
         }
     };
-    #[cfg(not(feature = "rt-tokio"))]
+    // Glommio runs one executor per thread: compress on its blocking pool,
+    // not on the thread that drives the connections.
+    #[cfg(all(not(feature = "rt-tokio"), feature = "rt-glommio", target_os = "linux"))]
+    let result = {
+        let (inner, source) = (Arc::clone(&cache.inner), info.original.clone());
+        glommio::executor()
+            .spawn_blocking(move || compress_into(&inner, &source, key, permit))
+            .await
+    };
+    #[cfg(not(any(feature = "rt-tokio", all(feature = "rt-glommio", target_os = "linux"))))]
     let result = compress_into(&cache.inner, &info.original, key, permit);
     match result {
         Ok(compressed) => Compression::Done(compressed),
@@ -765,8 +946,82 @@ async fn lookup_async(path: &Path, cache: &FileCache) -> Lookup {
             Err(e) => Lookup::Invalid(std::io::Error::other(e)),
         }
     }
-    #[cfg(not(feature = "rt-tokio"))]
+    #[cfg(all(not(feature = "rt-tokio"), feature = "rt-glommio", target_os = "linux"))]
+    {
+        let (inner, path) = (Arc::clone(&cache.inner), path.to_owned());
+        glommio::executor()
+            .spawn_blocking(move || inner.lookup(&path))
+            .await
+    }
+    #[cfg(not(any(feature = "rt-tokio", all(feature = "rt-glommio", target_os = "linux"))))]
     cache.inner.lookup(path)
+}
+
+const NOSNIFF: HeaderValue = HeaderValue::from_static("nosniff");
+
+// The headers that describe the selected representation. Every response that
+// carries it, compressed on the fly, from a sidecar or identity, sends the
+// same set: a compressed upload served as an attachment must not render inline.
+fn representation_headers(
+    headers: &mut HeaderMap,
+    info: &FileInfo,
+    etag: HeaderValue,
+    last_modified: HeaderValue,
+    opts: &ServeOptions<'_>,
+) -> std::io::Result<()> {
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&info.mime_type).map_err(std::io::Error::other)?,
+    );
+    headers.insert(header::LAST_MODIFIED, last_modified);
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(opts.content_disposition).map_err(std::io::Error::other)?,
+    );
+    headers.insert(header::ETAG, etag);
+    // Browsers must not sniff a served upload into an executable type.
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, NOSNIFF);
+    Ok(())
+}
+
+// An HTTP-date, or `None` when the value is not one; such a precondition is
+// then ignored (RFC 9110 sections 13.1.3 and 13.1.4).
+fn parse_http_date(value: &HeaderValue) -> Option<SystemTime> {
+    let date: httpdate::HttpDate = value.to_str().ok()?.trim().parse().ok()?;
+    Some(date.into())
+}
+
+// A modification time at the one-second granularity of HTTP-dates.
+fn http_seconds(time: SystemTime) -> SystemTime {
+    httpdate::HttpDate::from(time).into()
+}
+
+// Whether an If-Range validator still names the representation a range would
+// be taken from: an exact strong entity tag, or exactly its Last-Modified date.
+// A date is a strong validator only if the file was modified at least one
+// second before `now`, the response's Date (RFC 9110 sections 8.8.2.2 and
+// 13.1.5): a second write within that second would keep the same date.
+fn if_range_matches(
+    validator: &HeaderValue,
+    etag: &str,
+    modified: SystemTime,
+    now: SystemTime,
+) -> bool {
+    let Ok(value) = validator.to_str() else {
+        return false;
+    };
+    let value = value.trim();
+    if value.starts_with("W/") {
+        // A weak tag never matches (RFC 9110 section 13.1.5).
+        return false;
+    }
+    if value.starts_with('"') {
+        return value == etag;
+    }
+    let strong = now
+        .duration_since(modified)
+        .is_ok_and(|age| age >= Duration::from_secs(1));
+    strong && parse_http_date(validator).is_some_and(|date| date == http_seconds(modified))
 }
 
 fn file_vary_header(allow_ranges: bool) -> HeaderValue {
@@ -872,17 +1127,11 @@ fn lookup_response(
 ) -> Result<Arc<FileInfo>, Box<Prepared>> {
     match lookup {
         Lookup::Found(info) => Ok(info),
-        Lookup::Missing(e) => {
-            error!(
-                "File server failed to get metadata for path: {}: {e}",
-                path.display()
-            );
-            Err(Box::new(Prepared {
-                status: StatusCode::NOT_FOUND,
-                headers: get_error_headers!(opts.close_on_error),
-                body: Bytes::new(),
-            }))
-        }
+        // A missing path (or one that names no regular file) is a client error,
+        // not a server fault: log it quietly. So is a file that vanished while
+        // it was being validated.
+        Lookup::Missing(e) => not_found(path, &e, opts),
+        Lookup::Invalid(e) if e.kind() == std::io::ErrorKind::NotFound => not_found(path, &e, opts),
         Lookup::Invalid(e) => {
             error!("Failed to validate file {}: {e}", path.display());
             Err(Box::new(Prepared {
@@ -892,6 +1141,19 @@ fn lookup_response(
             }))
         }
     }
+}
+
+fn not_found(
+    path: &Path,
+    e: &std::io::Error,
+    opts: &ServeOptions<'_>,
+) -> Result<Arc<FileInfo>, Box<Prepared>> {
+    debug!("File server has no file at {}: {e}", path.display());
+    Err(Box::new(Prepared {
+        status: StatusCode::NOT_FOUND,
+        headers: get_error_headers!(opts.close_on_error),
+        body: Bytes::new(),
+    }))
 }
 
 fn select<S: Session>(session: &S, info: &FileInfo, opts: &ServeOptions<'_>) -> Selection {
@@ -907,19 +1169,20 @@ fn select<S: Session>(session: &S, info: &FileInfo, opts: &ServeOptions<'_>) -> 
     } else {
         opts.encoding_order
     };
+    let mime_type: Mime = info
+        .mime_type
+        .parse()
+        .unwrap_or(mime::APPLICATION_OCTET_STREAM);
     let encoding = match session.req_header(&header::ACCEPT_ENCODING) {
-        Some(val) => {
-            let mime_type: Mime = info
-                .mime_type
-                .parse()
-                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-            choose_encoding(&val, &mime_type, encoding_order)
-        }
+        Some(val) => choose_encoding(&val, &mime_type, encoding_order),
         _ => EncodingType::None,
     };
     let (min_size, max_size) = opts.compress_sizes;
     let size = info.original.stamp.size;
-    let can_compress = size >= min_size && size <= max_size && range.is_none();
+    // A precompressed sidecar is still served for these types: its publisher
+    // chose to compress the file.
+    let can_compress =
+        size >= min_size && size <= max_size && range.is_none() && !already_compressed(&mime_type);
     Selection {
         encoding: available_file_encoding(info, encoding, can_compress),
         range,
@@ -955,9 +1218,20 @@ fn plan<S: Session>(
         (None, None) => return Err(std::io::Error::other("no file representation to serve")),
     };
 
-    // If-Match must run before If-None-Match, range handling and the body.
-    if session.req_header(&header::IF_MATCH).is_some()
-        && !if_match_satisfied(&session.req_headers(), &etag)
+    // Preconditions in the order of RFC 9110 section 13.2.2. If-Match must run
+    // before If-None-Match, range handling and the body.
+    let modified = info.original.stamp.modified;
+    if session.req_header(&header::IF_MATCH).is_some() {
+        if !if_match_satisfied(&session.req_headers(), &etag) {
+            return Ok(Plan::Respond(error_response(
+                StatusCode::PRECONDITION_FAILED,
+                opts,
+            )));
+        }
+    } else if let Some(since) = session
+        .req_header(&header::IF_UNMODIFIED_SINCE)
+        .and_then(|value| parse_http_date(&value))
+        && http_seconds(modified) > since
     {
         return Ok(Plan::Respond(error_response(
             StatusCode::PRECONDITION_FAILED,
@@ -974,11 +1248,35 @@ fn plan<S: Session>(
     let last_modified =
         HeaderValue::from_str(&info.last_modified_str).map_err(std::io::Error::other)?;
 
-    if let Some(header_val) = session.req_header(&header::IF_NONE_MATCH)
-        && if_none_match_contains(&header_val, &etag)
-    {
+    let method = session.req_method();
+    let safe_method = method == http::Method::GET || method == http::Method::HEAD;
+    let not_modified = match session.req_header(&header::IF_NONE_MATCH) {
+        Some(value) => {
+            if if_none_match_contains(&value, &etag) {
+                if !safe_method {
+                    return Ok(Plan::Respond(error_response(
+                        StatusCode::PRECONDITION_FAILED,
+                        opts,
+                    )));
+                }
+                true
+            } else {
+                false
+            }
+        }
+        // Only evaluated without If-None-Match, and only for GET and HEAD.
+        None => {
+            safe_method
+                && session
+                    .req_header(&header::IF_MODIFIED_SINCE)
+                    .and_then(|value| parse_http_date(&value))
+                    .is_some_and(|since| http_seconds(modified) <= since)
+        }
+    };
+    if not_modified {
         headers.insert(header::ETAG, etag_value);
         headers.insert(header::LAST_MODIFIED, last_modified);
+        headers.insert(header::X_CONTENT_TYPE_OPTIONS, NOSNIFF);
         return Ok(Plan::Respond(Prepared {
             status: StatusCode::NOT_MODIFIED,
             headers,
@@ -986,8 +1284,10 @@ fn plan<S: Session>(
         }));
     }
 
-    let head = session.req_method() == http::Method::HEAD;
-    let content_type = HeaderValue::from_str(&info.mime_type).map_err(std::io::Error::other)?;
+    let head = method == http::Method::HEAD;
+    // Every 200 and 206 carries the same representation headers, whichever
+    // branch below produces its body.
+    representation_headers(&mut headers, info, etag_value, last_modified, opts)?;
     let Some(version) = selected else {
         let Some(dynamic) = dynamic else {
             return Err(std::io::Error::other("no file representation to serve"));
@@ -1000,9 +1300,6 @@ fn plan<S: Session>(
         if !opts.disable_content_length {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(dynamic.len));
         }
-        headers.insert(header::CONTENT_TYPE, content_type);
-        headers.insert(header::ETAG, etag_value);
-        headers.insert(header::LAST_MODIFIED, last_modified);
         return Ok(Plan::Respond(Prepared {
             status: StatusCode::OK,
             headers,
@@ -1011,15 +1308,19 @@ fn plan<S: Session>(
     };
 
     let total_size = version.stamp.size;
-    // If-Range matching is not implemented yet; keep returning the complete
-    // representation rather than applying an unchecked conditional range.
-    let range = if session.req_header(&header::IF_RANGE).is_some() {
-        ByteRange::Ignored
-    } else {
-        selection
-            .range
-            .as_ref()
-            .map_or(ByteRange::Ignored, |h| parse_byte_range(h, total_size))
+    // A Range with an If-Range that no longer names this representation gets
+    // the complete representation, never bytes of a different version.
+    let range = match &selection.range {
+        Some(range)
+            if session
+                .req_header(&header::IF_RANGE)
+                .is_none_or(|validator| {
+                    if_range_matches(&validator, &etag, modified, SystemTime::now())
+                }) =>
+        {
+            parse_byte_range(range, total_size)
+        }
+        _ => ByteRange::Ignored,
     };
 
     if range == ByteRange::Unsatisfiable {
@@ -1034,14 +1335,6 @@ fn plan<S: Session>(
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(Plan::Respond(response));
     }
-
-    headers.insert(header::CONTENT_TYPE, content_type);
-    headers.insert(header::LAST_MODIFIED, last_modified);
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(opts.content_disposition).map_err(std::io::Error::other)?,
-    );
-    headers.insert(header::ETAG, etag_value);
 
     let (status, start, end) = if let ByteRange::Satisfiable(r) = range {
         headers.insert(
@@ -1077,7 +1370,7 @@ fn plan<S: Session>(
 }
 
 #[cfg(feature = "net-h1-server")]
-fn send_prepared<S: Session>(session: &mut S, response: Prepared) -> std::io::Result<()> {
+fn send_prepared<S: BlockingSession>(session: &mut S, response: Prepared) -> std::io::Result<()> {
     session
         .status_code(response.status)
         .headers(&response.headers)?
@@ -1104,7 +1397,7 @@ async fn send_prepared_async<S: Session>(
 // Answer every response that needs no bytes from the file, or return what to
 // send from it.
 #[cfg(feature = "net-h1-server")]
-fn prepare<S: Session>(
+fn prepare<S: BlockingSession>(
     session: &mut S,
     info: &FileInfo,
     cache: &FileCache,
@@ -1220,7 +1513,7 @@ fn open_version(version: &FileVersion, start: u64) -> std::io::Result<std::fs::F
 }
 
 #[cfg(feature = "net-h1-server")]
-pub fn serve_h1<S: Session>(
+pub fn serve_h1<S: H1Streaming>(
     session: &mut S,
     path: &Path,
     file_cache: &FileCache,
@@ -1237,7 +1530,7 @@ pub fn serve_h1<S: Session>(
         close_on_error: true,
         disable_content_length: false,
     };
-    let info = match lookup_response(file_cache.inner.lookup(path), path, &opts) {
+    let info = match lookup_response(lookup_now(path, file_cache), path, &opts) {
         Ok(info) => info,
         Err(response) => return send_prepared(session, *response),
     };
@@ -1399,7 +1692,7 @@ async fn read_small_body(
 }
 
 #[cfg(feature = "net-h2-server")]
-pub async fn serve_h1_async<S: Session>(
+pub async fn serve_h1_async<S: H1StreamingAsync>(
     session: &mut S,
     path: &Path,
     file_cache: &FileCache,
@@ -1458,7 +1751,7 @@ pub async fn serve_h1_async<S: Session>(
 }
 
 #[cfg(feature = "net-h2-server")]
-pub async fn serve_h2<S: Session>(
+pub async fn serve_h2<S: H2Streaming>(
     session: &mut S,
     path: &Path,
     file_cache: &FileCache,
@@ -1505,25 +1798,27 @@ pub async fn serve_h2<S: Session>(
         reader,
         bytes_to_send,
         stream_threshold_and_chunk_size.1,
+        file_cache.inner.limits.send_idle_timeout,
     )
     .await
 }
 
 #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
-pub async fn serve_h3<S: Session>(
+pub async fn serve_h3<S: H3Streaming>(
     session: &mut S,
     path: &Path,
     file_cache: &FileCache,
     encoding_order: &[EncodingType],
     min_max_compress_thresholds: (u64, u64),
     stream_threshold_and_chunk_size: (u64, usize),
+    content_disposition_allow_ranges: (&str, bool),
 ) -> std::io::Result<()> {
     // HTTP/3 sends no Content-Length: only the stream's FIN ends the body.
     let opts = ServeOptions {
         encoding_order,
         compress_sizes: min_max_compress_thresholds,
-        content_disposition: "inline",
-        allow_ranges: true,
+        content_disposition: content_disposition_allow_ranges.0,
+        allow_ranges: content_disposition_allow_ranges.1,
         close_on_error: false,
         disable_content_length: true,
     };
@@ -1785,11 +2080,84 @@ fn parse_byte_range(header: &HeaderValue, total_size: u64) -> ByteRange {
     ByteRange::Satisfiable(start..end)
 }
 
+/// The dot-prefixed path segments [`safe_join`] serves: `.well-known` (RFC 8615).
+pub const DEFAULT_ALLOWED_DOT_SEGMENTS: &[&str] = &[".well-known"];
+
+/// How [`safe_join_with`] confines a request path.
+#[derive(Clone, Copy, Debug)]
+pub struct SafeJoinOptions<'a> {
+    /// Dot-prefixed path segments to serve (compared ASCII case-insensitively);
+    /// every other hidden file or directory is refused. Default:
+    /// [`DEFAULT_ALLOWED_DOT_SEGMENTS`]. `&[]` refuses every hidden file.
+    pub allowed_dot_segments: &'a [&'a str],
+    /// Directories outside the root that symlinks inside it may point into,
+    /// such as a deployment's shared `uploads` directory linked from its
+    /// release (`public/uploads -> ../../shared/uploads`). A resolved path is
+    /// accepted when it lies under the root or under one of these. Default:
+    /// none, so every symlink that leaves the root is refused. Only list
+    /// directories whose whole content may be served.
+    pub extra_roots: &'a [&'a Path],
+}
+
+impl Default for SafeJoinOptions<'_> {
+    fn default() -> Self {
+        Self {
+            allowed_dot_segments: DEFAULT_ALLOWED_DOT_SEGMENTS,
+            extra_roots: &[],
+        }
+    }
+}
+
 /// Safely map a request path (e.g. from `Session::req_path()`) to a filesystem path
 /// confined under `root`, or `None` if it would escape the root.
 ///
-/// The input must already be percent-decoded
+/// The input must already be percent-decoded. Hidden files and directories
+/// (a segment starting with `.`, such as `.git` or `.env`) are refused, except
+/// those in [`DEFAULT_ALLOWED_DOT_SEGMENTS`]; see [`safe_join_with`]. On
+/// Windows, segments with a `:` (alternate data streams such as `x::$DATA`)
+/// or ending in `.` or a space (which Windows strips) are refused too.
+///
+/// When the joined path exists, it is resolved, symlinks included, and refused
+/// unless it stays under the resolved `root`: a symlink inside the root cannot
+/// expose a file outside it ([`SafeJoinOptions::extra_roots`] allows chosen
+/// directories). The resolved path is checked for hidden components again, so
+/// a symlink, or a Windows short name such as `GIT~1`, cannot reach `.git`.
+/// The resolved (canonical) path is returned, so the caller opens the path
+/// that was checked; the MIME type and precompressed sidecars of a symlinked
+/// file therefore follow its target. This touches the file system (a few
+/// `stat`s), and a path that does not exist yet is returned unresolved. If
+/// `root` itself cannot be resolved (some Windows drives cannot be
+/// canonicalized), only the lexical checks apply and the joined path is
+/// returned.
 pub fn safe_join(root: &Path, req_path: &str) -> Option<PathBuf> {
+    safe_join_with(root, req_path, &SafeJoinOptions::default())
+}
+
+/// Like [`safe_join`], but serve the dot-prefixed segments in `allowed_dot_segments`
+/// (compared ASCII case-insensitively) instead of the default list. Pass `&[]`
+/// to refuse every hidden file.
+pub fn safe_join_allowing(
+    root: &Path,
+    req_path: &str,
+    allowed_dot_segments: &[&str],
+) -> Option<PathBuf> {
+    safe_join_with(
+        root,
+        req_path,
+        &SafeJoinOptions {
+            allowed_dot_segments,
+            ..SafeJoinOptions::default()
+        },
+    )
+}
+
+/// Like [`safe_join`], with the hidden segments it serves and the directories
+/// outside `root` that symlinks may reach set by `options`.
+pub fn safe_join_with(
+    root: &Path,
+    req_path: &str,
+    options: &SafeJoinOptions<'_>,
+) -> Option<PathBuf> {
     // Defensive: ignore any query/fragment if a raw target was passed in.
     let path = req_path.split(['?', '#']).next().unwrap_or("");
 
@@ -1808,6 +2176,15 @@ pub fn safe_join(root: &Path, req_path: &str) -> Option<PathBuf> {
                 if seg.contains('\0') {
                     return None;
                 }
+                if !servable_name(seg, options.allowed_dot_segments) {
+                    return None;
+                }
+                // Windows drops a trailing dot or space: it could bypass an
+                // extension or name check.
+                #[cfg(windows)]
+                if seg.ends_with('.') || seg.ends_with(' ') {
+                    return None;
+                }
                 // Accept only a single "normal" path component; anything the OS would
                 // treat as a root, prefix (e.g. `C:`), or separator is rejected.
                 let mut comps = Path::new(seg).components();
@@ -1822,7 +2199,108 @@ pub fn safe_join(root: &Path, req_path: &str) -> Option<PathBuf> {
         }
     }
 
-    Some(out)
+    confine(root, out, options)
+}
+
+// Whether a path component may be served: not hidden (unless allowed) and,
+// on Windows, no `:`, which opens an alternate data stream (`name::$DATA`
+// opens `name`).
+fn servable_name(name: &str, allowed_dot_segments: &[&str]) -> bool {
+    let hidden = name.starts_with('.')
+        && !allowed_dot_segments
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name));
+    let data_stream = cfg!(windows) && name.contains(':');
+    !hidden && !data_stream
+}
+
+// Whether `resolved` lies under `base` with only servable components below it.
+// Checking the resolved names catches what the request did not spell out: a
+// symlink to a hidden file, or a Windows 8.3 short name (`GIT~1` for `.git`).
+fn confined_under(resolved: &Path, base: &Path, allowed_dot_segments: &[&str]) -> bool {
+    let Ok(relative) = resolved.strip_prefix(base) else {
+        return false;
+    };
+    relative.components().all(|component| match component {
+        Component::Normal(name) => servable_name(&name.to_string_lossy(), allowed_dot_segments),
+        _ => false,
+    })
+}
+
+// Resolve `path` and refuse it unless it stays under the resolved `root` (or
+// an extra root) without passing through a hidden directory. Returns the
+// resolved path, so the caller opens what was checked rather than resolving
+// the symlinks again.
+fn confine(root: &Path, path: PathBuf, options: &SafeJoinOptions<'_>) -> Option<PathBuf> {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Some(path);
+    };
+    match std::fs::canonicalize(&path) {
+        Ok(resolved) => {
+            let allowed = options.allowed_dot_segments;
+            let inside = confined_under(&resolved, &root, allowed)
+                || options.extra_roots.iter().any(|extra| {
+                    // An extra root that cannot be resolved admits nothing.
+                    std::fs::canonicalize(extra)
+                        .is_ok_and(|extra| confined_under(&resolved, &extra, allowed))
+                });
+            inside.then_some(resolved)
+        }
+        // Nothing to serve there (the caller answers 404); a dangling symlink,
+        // which could later point anywhere, is refused outright.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            std::fs::symlink_metadata(&path).is_err().then_some(path)
+        }
+        // Unresolvable for another reason (a symlink loop, say): fail closed.
+        Err(_) => None,
+    }
+}
+
+// Formats that are compressed already: compressing them again on the fly
+// costs CPU and saves (almost) nothing. Unknown types (octet-stream) are
+// usually binary, often compressed, as well.
+fn already_compressed(mime: &Mime) -> bool {
+    if mime.suffix().is_some_and(|suffix| suffix.as_str() == "zip") {
+        return true;
+    }
+    let essence = mime.essence_str();
+    // WOFF fonts, and office documents, which are ZIP archives.
+    if essence.starts_with("font/woff")
+        || essence.starts_with("application/vnd.openxmlformats-officedocument.")
+        || essence.starts_with("application/vnd.oasis.opendocument.")
+    {
+        return true;
+    }
+    matches!(
+        essence,
+        "application/octet-stream"
+            | "application/zip"
+            | "application/gzip"
+            | "application/x-gzip"
+            | "application/x-7z-compressed"
+            | "application/x-rar-compressed"
+            | "application/vnd.rar"
+            | "application/zstd"
+            | "application/x-zstd"
+            | "application/x-brotli"
+            | "application/x-bzip"
+            | "application/x-bzip2"
+            | "application/x-xz"
+            | "application/x-lzip"
+            | "application/x-lzma"
+            | "application/x-compress"
+            | "application/x-compressed"
+            | "application/java-archive"
+            | "application/vnd.android.package-archive"
+            | "application/pdf"
+            | "application/font-woff"
+            | "application/x-font-woff"
+    )
 }
 
 fn choose_encoding(accept: &HeaderValue, mime: &Mime, order: &[EncodingType]) -> EncodingType {
@@ -2101,7 +2579,7 @@ async fn pump_file(
 }
 
 #[cfg(feature = "net-h2-server")]
-pub async fn serve_h2_streaming<S: Session>(
+pub async fn serve_h2_streaming<S: H2Streaming>(
     session: &mut S,
     status: http::StatusCode,
     file_path: &std::path::Path,
@@ -2120,16 +2598,25 @@ pub async fn serve_h2_streaming<S: Session>(
         );
     }
     session.headers(&headers)?;
-    send_h2_file(session, status, file, end - start, chunk_size).await
+    send_h2_file(
+        session,
+        status,
+        file,
+        end - start,
+        chunk_size,
+        FileCache::DEFAULT_SEND_IDLE_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(feature = "net-h2-server")]
-async fn send_h2_file<S: Session>(
+async fn send_h2_file<S: H2Streaming>(
     session: &mut S,
     status: StatusCode,
     mut file: AsyncFileReader,
     mut remaining: u64,
     chunk_size: usize,
+    idle_timeout: Duration,
 ) -> std::io::Result<()> {
     let chunk_size = if chunk_size == 0 {
         64 * 1024
@@ -2149,23 +2636,22 @@ async fn send_h2_file<S: Session>(
             stream.reserve_capacity(wanted);
             let mut cap = stream.capacity();
             if cap == 0 {
+                // A peer that stopped reading (such as a paused video) grants
+                // no window; give up on the stream only after a long idle time.
                 #[cfg(feature = "rt-tokio")]
                 {
-                    cap = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        stream.next_capacity(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "H2 send capacity timed out",
-                        )
-                    })??;
+                    cap = tokio::time::timeout(idle_timeout, stream.next_capacity())
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "H2 send capacity timed out",
+                            )
+                        })??;
                 }
                 #[cfg(all(not(feature = "rt-tokio"), feature = "rt-glommio", target_os = "linux"))]
                 {
-                    cap = glommio::timer::timeout(std::time::Duration::from_secs(3), async {
+                    cap = glommio::timer::timeout(idle_timeout, async {
                         stream
                             .next_capacity()
                             .await
@@ -2203,7 +2689,7 @@ async fn send_h2_file<S: Session>(
 // read returns an error before the last chunk, and the session then resets the
 // stream instead of finishing it.
 #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
-async fn send_h3_body<S: Session>(
+async fn send_h3_body<S: H3Streaming>(
     session: &mut S,
     reader: &mut AsyncFileReader,
     len: u64,
@@ -2219,7 +2705,7 @@ async fn send_h3_body<S: Session>(
 }
 
 #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
-pub async fn serve_h3_streaming<S: Session>(
+pub async fn serve_h3_streaming<S: H3Streaming>(
     session: &mut S,
     status: http::StatusCode,
     file_path: &std::path::Path,

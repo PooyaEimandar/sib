@@ -1,3 +1,23 @@
+// Runtime features are additive, but `BucketTtlCache` exposes either blocking
+// methods (`rt-may`) or async ones (`rt-tokio` / `rt-glommio`) under the same
+// names, so the two families cannot be combined. `rt-tokio` and `rt-glommio`
+// can: the cache picks the runtime of the calling task. Only the `rt-may`
+// feature counts here; the `may` dependency that `net-h1-server` pulls in
+// does not select the blocking API.
+#[cfg(all(feature = "rt-may", any(feature = "rt-tokio", feature = "rt-glommio")))]
+compile_error!(
+    "db-fdb: enable either `rt-may` (blocking API) or `rt-tokio`/`rt-glommio` (async API), not both"
+);
+
+// glommio only exists on Linux; elsewhere `rt-glommio` alone leaves the async
+// cache with no timer to wait on.
+#[cfg(all(
+    feature = "rt-glommio",
+    not(feature = "rt-tokio"),
+    not(target_os = "linux")
+))]
+compile_error!("db-fdb: `rt-glommio` is Linux-only; enable `rt-tokio` on this target");
+
 pub mod cache;
 pub mod db;
 pub mod future;

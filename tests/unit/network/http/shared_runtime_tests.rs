@@ -1,4 +1,6 @@
 use crate::network::http::{
+    h1_session_async::H1SessionAsync,
+    h2_session::H2Session,
     server::{H2Config, HFactory},
     session::{HAsyncService, Session},
     wt::{WTConfig, WtService, WtSession},
@@ -61,13 +63,40 @@ impl HFactory for SharedService {
     }
 }
 
+impl SharedService {
+    async fn respond<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+        // Exercise the non-Send service futures supported by Sib's API.
+        let body = std::rc::Rc::new(Bytes::from_static(b"shared runtime"));
+        tokio::task::yield_now().await;
+        self.assert_caller_runtime();
+        self.http_requests.fetch_add(1, Ordering::SeqCst);
+        session
+            .status_code(http::StatusCode::OK)
+            .header_str("content-length", &body.len().to_string())?
+            .body((*body).clone())
+            .eom_async()
+            .await
+    }
+}
+
 #[async_trait::async_trait(?Send)]
-impl HAsyncService for SharedService {
-    async fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl HAsyncService<H2Session> for SharedService {
+    async fn call(&self, session: &mut H2Session) -> std::io::Result<()> {
+        self.assert_caller_runtime();
+        self.respond(session).await
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl<'a> HAsyncService<H1SessionAsync<'a>> for SharedService {
+    async fn call(&self, session: &mut H1SessionAsync<'a>) -> std::io::Result<()> {
         self.assert_caller_runtime();
         #[cfg(feature = "net-ws-server")]
-        if session.is_ws() {
-            use crate::network::http::ws::{MessageAssembler, OpCode};
+        if crate::network::http::session::WsSessionAsync::is_ws(session) {
+            use crate::network::http::{
+                session::WsSessionAsync,
+                ws::{MessageAssembler, OpCode},
+            };
             session.ws_accept_async().await?;
             let mut messages = MessageAssembler::new(32, 4)?;
             loop {
@@ -82,17 +111,7 @@ impl HAsyncService for SharedService {
                 }
             }
         }
-        // Exercise the non-Send service futures supported by Sib's API.
-        let body = std::rc::Rc::new(Bytes::from_static(b"shared runtime"));
-        tokio::task::yield_now().await;
-        self.assert_caller_runtime();
-        self.http_requests.fetch_add(1, Ordering::SeqCst);
-        session
-            .status_code(http::StatusCode::OK)
-            .header_str("content-length", &body.len().to_string())?
-            .body((*body).clone())
-            .eom_async()
-            .await
+        self.respond(session).await
     }
 }
 

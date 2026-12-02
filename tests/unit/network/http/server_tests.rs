@@ -18,18 +18,27 @@ cfg_if::cfg_if! {
         all(feature = "net-h3-server", target_os = "linux"),
         feature = "net-ws-server"))]
     {
+        #[cfg(any(
+            feature = "net-h1-server",
+            feature = "net-h2-server",
+            all(feature = "net-h3-server", target_os = "linux")
+        ))]
         use crate::network::http::session::Session;
-        use std::sync::Once;
-
-        static INIT: Once = Once::new();
     }
 }
 
 pub struct EchoServer;
 
 #[cfg(feature = "net-h1-server")]
-impl HService for EchoServer {
-    fn call<SE: Session>(&self, session: &mut SE) -> std::io::Result<()> {
+impl<'a> HService<crate::network::http::h1_session::H1Session<'a>> for EchoServer {
+    fn call(
+        &self,
+        session: &mut crate::network::http::h1_session::H1Session<'a>,
+    ) -> std::io::Result<()> {
+        use crate::network::http::session::BlockingSession;
+        #[cfg(feature = "net-ws-server")]
+        use crate::network::http::session::WsSession;
+
         // WebSocket upgrade path
         #[cfg(feature = "net-ws-server")]
         if session.is_ws() {
@@ -173,18 +182,58 @@ impl HService for EchoServer {
     feature = "net-h2-server",
     all(feature = "net-h3-server", target_os = "linux")
 ))]
+impl EchoServer {
+    /// Echo the request line and body; every async session can do this.
+    async fn echo_async<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+        let req_host = session.req_host();
+        let req_method = session.req_method();
+        let req_path = session.req_path().to_owned();
+        let http_version = session.req_http_version();
+        let req_body = session
+            .req_body_async(std::time::Duration::from_secs(5))
+            .await;
+        let body = bytes::Bytes::from(format!(
+            "Http version: {http_version:?}, Echo: {req_method:?} {req_host:?} {req_path:?}\r\nBody: {req_body:?}"
+        ));
+
+        let content_len = body.len().to_string();
+        session
+            .status_code(http::StatusCode::OK)
+            .header(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("text/plain"),
+            )?
+            .header(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_str(&content_len).expect("content_len"),
+            )?
+            .body(body)
+            .eom_async()
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "net-h2-server")]
 #[async_trait::async_trait(?Send)]
-impl HAsyncService for EchoServer {
-    async fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
-        #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
-        if session.req_path() == "/h3-truncated" {
-            // Fail after part of the body, as a file read error would.
-            session.start_h3_streaming().await?;
-            session
-                .send_h3_data(bytes::Bytes::from_static(b"partial"), false)
-                .await?;
-            return Err(std::io::Error::other("body source failed mid-stream"));
-        }
+impl HAsyncService<crate::network::http::h2_session::H2Session> for EchoServer {
+    async fn call(
+        &self,
+        session: &mut crate::network::http::h2_session::H2Session,
+    ) -> std::io::Result<()> {
+        self.echo_async(session).await
+    }
+}
+
+#[cfg(feature = "net-h2-server")]
+#[async_trait::async_trait(?Send)]
+impl<'a> HAsyncService<crate::network::http::h1_session_async::H1SessionAsync<'a>> for EchoServer {
+    async fn call(
+        &self,
+        session: &mut crate::network::http::h1_session_async::H1SessionAsync<'a>,
+    ) -> std::io::Result<()> {
+        #[cfg(feature = "net-ws-server")]
+        use crate::network::http::session::WsSessionAsync;
 
         // WebSocket upgrade path
         #[cfg(feature = "net-ws-server")]
@@ -193,7 +242,8 @@ impl HAsyncService for EchoServer {
                 session
                     .status_code(http::StatusCode::BAD_REQUEST)
                     .header_str("Connection", "close")?
-                    .eom()?;
+                    .eom_async()
+                    .await?;
                 return Err(e);
             }
 
@@ -303,32 +353,27 @@ impl HAsyncService for EchoServer {
             ));
         }
 
-        let req_host = session.req_host();
-        let req_method = session.req_method();
-        let req_path = session.req_path().to_owned();
-        let http_version = session.req_http_version();
-        let req_body = session
-            .req_body_async(std::time::Duration::from_secs(5))
-            .await;
-        let body = bytes::Bytes::from(format!(
-            "Http version: {http_version:?}, Echo: {req_method:?} {req_host:?} {req_path:?}\r\nBody: {req_body:?}"
-        ));
+        self.echo_async(session).await
+    }
+}
 
-        let content_len = body.len().to_string();
-        session
-            .status_code(http::StatusCode::OK)
-            .header(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("text/plain"),
-            )?
-            .header(
-                http::header::CONTENT_LENGTH,
-                http::HeaderValue::from_str(&content_len).expect("content_len"),
-            )?
-            .body(body)
-            .eom_async()
-            .await?;
-        Ok(())
+#[cfg(all(feature = "net-h3-server", target_os = "linux"))]
+#[async_trait::async_trait(?Send)]
+impl HAsyncService<crate::network::http::h3_session::H3Session> for EchoServer {
+    async fn call(
+        &self,
+        session: &mut crate::network::http::h3_session::H3Session,
+    ) -> std::io::Result<()> {
+        use crate::network::http::session::H3Streaming;
+        if session.req_path() == "/h3-truncated" {
+            // Fail after part of the body, as a file read error would.
+            session.start_h3_streaming().await?;
+            session
+                .send_h3_data(bytes::Bytes::from_static(b"partial"), false)
+                .await?;
+            return Err(std::io::Error::other("body source failed mid-stream"));
+        }
+        self.echo_async(session).await
     }
 }
 
@@ -1197,4 +1242,180 @@ fn session_slots_stop_at_the_limit_and_free_on_drop() {
     let third = SessionSlot::acquire(&live, 2).unwrap();
     drop((second, third));
     assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn parse_authority_takes_only_valid_hosts_and_ports() {
+    use super::parse_authority;
+    let some = |host: &str, port| Some((host.to_owned(), port));
+    assert_eq!(parse_authority("example.com"), some("example.com", None));
+    assert_eq!(
+        parse_authority(" example.com:8080 "),
+        some("example.com", Some(8080))
+    );
+    assert_eq!(parse_authority("example.com:"), some("example.com", None));
+    assert_eq!(parse_authority("[::1]:8443"), some("::1", Some(8443)));
+    assert_eq!(parse_authority("[::1]"), some("::1", None));
+    assert_eq!(
+        parse_authority("127.0.0.1:65535"),
+        some("127.0.0.1", Some(65535))
+    );
+    for junk in [
+        "",
+        " ",
+        ":80",
+        "a@b",
+        "a/b",
+        "a@b/c",
+        "h:99999",
+        "h:8x",
+        "a b",
+        "a:1:2",
+        "[::1",
+        "[zz]",
+        "[::1]x",
+        "[::1]:99999",
+        "h?q",
+    ] {
+        assert_eq!(parse_authority(junk), None, "{junk:?}");
+    }
+}
+
+/// A TLS client's transport that holds writes back while `hold` is set, so
+/// several TLS records reach the server in one TCP segment, and records the
+/// bytes it reads.
+#[cfg(feature = "net-h1-server")]
+#[derive(Debug)]
+struct HeldWire {
+    tcp: std::net::TcpStream,
+    hold: bool,
+    held: Vec<u8>,
+    seen: Vec<u8>,
+}
+
+#[cfg(feature = "net-h1-server")]
+impl std::io::Read for HeldWire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.tcp.read(buf)?;
+        self.seen.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "net-h1-server")]
+impl std::io::Write for HeldWire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.hold {
+            self.held.extend_from_slice(buf);
+            Ok(buf.len())
+        } else {
+            self.tcp.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn h1_tls_reads_records_that_arrive_together_and_answers_in_one_record() {
+    use crate::{MtlsIdentity, network::http::server::H1Config};
+    use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+    use std::{
+        io::{Read, Write},
+        time::Duration,
+    };
+
+    let tls = MtlsIdentity::generate(&[], &[], false).unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    // No io_timeout: the server waits for input without a read timeout.
+    let server = EchoServer
+        .start_h1_tls(
+            addr,
+            (
+                None,
+                tls.server_cert_pem.as_bytes(),
+                tls.server_key_pem.as_bytes(),
+            ),
+            H1Config {
+                io_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+
+    let tcp = std::net::TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let wire = HeldWire {
+        tcp,
+        hold: false,
+        held: Vec::new(),
+        seen: Vec::new(),
+    };
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    // TLS 1.2 shows each record's content type on the wire.
+    connector
+        .set_max_proto_version(Some(SslVersion::TLS1_2))
+        .unwrap();
+    let mut client = connector.build().connect("localhost", wire).unwrap();
+
+    // One request head in two records, sent in one segment.
+    client.get_mut().hold = true;
+    client
+        .write_all(b"GET /test HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
+    client.write_all(b"X-Second-Record: 1\r\n\r\n").unwrap();
+    let wire = client.get_mut();
+    wire.hold = false;
+    let held = std::mem::take(&mut wire.held);
+    wire.tcp.write_all(&held).unwrap();
+    wire.seen.clear();
+
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    let complete = |response: &[u8]| {
+        let text = String::from_utf8_lossy(response);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        head.lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .and_then(|len| len.trim().parse::<usize>().ok())
+            .is_some_and(|len| body.len() >= len)
+    };
+    while !complete(&response) {
+        let n = client
+            .read(&mut buf)
+            .expect("the server stalled on a record it had not read");
+        assert_ne!(n, 0, "closed early: {}", String::from_utf8_lossy(&response));
+        response.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+    assert!(text.contains("\"/test\""), "{text}");
+
+    // The whole small response, head and body, travels in one record.
+    let seen = &client.get_ref().seen;
+    let (mut at, mut records) = (0, 0);
+    while at + 5 <= seen.len() {
+        if seen[at] == 23 {
+            records += 1;
+        }
+        at += 5 + usize::from(u16::from_be_bytes([seen[at + 3], seen[at + 4]]));
+    }
+    assert_eq!(
+        records, 1,
+        "response took {records} application data records"
+    );
+
+    drop(client);
+    unsafe { server.coroutine().cancel() };
 }

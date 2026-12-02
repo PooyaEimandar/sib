@@ -114,17 +114,22 @@ pub fn run(example: impl Example) -> RenderResult<()> {
     }
 }
 
+/// What the wasm build's asynchronous start hands back to the event loop; a
+/// native start is synchronous and never builds one.
+#[cfg(target_arch = "wasm32")]
 struct Initialized {
     context: RenderContext,
     example: Box<dyn Example>,
 }
 
 enum RenderEvent {
+    #[cfg(target_arch = "wasm32")]
     Initialized(RenderResult<Initialized>),
 }
 
 enum AppState {
     New,
+    #[cfg(target_arch = "wasm32")]
     Initializing,
     Running {
         context: Box<RenderContext>,
@@ -133,11 +138,65 @@ enum AppState {
     Failed,
 }
 
+/// The render target used while the window surface is unavailable, kept
+/// across frames and rebuilt only when the surface size or format changes.
+struct OffscreenTarget {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
+impl OffscreenTarget {
+    fn matches(&self, config: &wgpu::SurfaceConfiguration) -> bool {
+        self.width == config.width && self.height == config.height && self.format == config.format
+    }
+
+    fn new(context: &RenderContext) -> Self {
+        let config = &context.surface_config;
+        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sib unavailable-surface render target"),
+            size: wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        Self {
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            _texture: texture,
+            width: config.width,
+            height: config.height,
+            format: config.format,
+        }
+    }
+
+    /// The cached view in `slot`, rebuilt if the surface changed.
+    fn view<'a>(slot: &'a mut Option<Self>, context: &RenderContext) -> &'a wgpu::TextureView {
+        if !slot
+            .as_ref()
+            .is_some_and(|target| target.matches(&context.surface_config))
+        {
+            *slot = None;
+        }
+        &slot.get_or_insert_with(|| Self::new(context)).view
+    }
+}
+
 struct Application {
     settings: ExampleSettings,
     state: AppState,
     pending_example: Option<Box<dyn Example>>,
     error: Option<RenderError>,
+    /// Belongs to the current device; cleared whenever the context is replaced.
+    offscreen: Option<OffscreenTarget>,
     /// While the surface is occluded or timing out, redraws are paused until
     /// this instant so the event loop sleeps instead of spinning.
     #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +215,7 @@ impl Application {
             state: AppState::New,
             pending_example: Some(Box::new(example)),
             error: None,
+            offscreen: None,
             redraw_paused_until: None,
         }
     }
@@ -169,6 +229,7 @@ impl Application {
             state: AppState::New,
             pending_example: Some(Box::new(example)),
             error: None,
+            offscreen: None,
             proxy,
         }
     }
@@ -236,6 +297,7 @@ impl Application {
             return;
         }
 
+        self.offscreen = None;
         self.state = AppState::Running {
             context: Box::new(context),
             example,
@@ -274,6 +336,7 @@ impl Application {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn accept_initialized(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -281,6 +344,7 @@ impl Application {
     ) {
         match initialized {
             Ok(Initialized { context, example }) => {
+                self.offscreen = None;
                 self.state = AppState::Running {
                     context: Box::new(context),
                     example,
@@ -310,8 +374,11 @@ impl ApplicationHandler<RenderEvent> for Application {
         self.initialize(event_loop, window, display_handle);
     }
 
+    // Natively no user event exists, so `event` is uninhabited and the loop unused.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: RenderEvent) {
         match event {
+            #[cfg(target_arch = "wasm32")]
             RenderEvent::Initialized(result) => self.accept_initialized(event_loop, result),
         }
     }
@@ -356,27 +423,13 @@ impl ApplicationHandler<RenderEvent> for Application {
                     }
                 }) else {
                     if self.settings.render_when_surface_unavailable {
-                        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
-                            label: Some("sib unavailable-surface render target"),
-                            size: wgpu::Extent3d {
-                                width: context.surface_config.width,
-                                height: context.surface_config.height,
-                                depth_or_array_layers: 1,
-                            },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: context.surface_config.format,
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                            view_formats: &[],
-                        });
-                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let view = OffscreenTarget::view(&mut self.offscreen, context);
                         let mut encoder = context.device.create_command_encoder(
                             &wgpu::CommandEncoderDescriptor {
                                 label: Some("sib unavailable-surface frame encoder"),
                             },
                         );
-                        if let Err(error) = example.render(context, &view, &mut encoder) {
+                        if let Err(error) = example.render(context, view, &mut encoder) {
                             self.fail(event_loop, error);
                             return;
                         }
@@ -384,8 +437,9 @@ impl ApplicationHandler<RenderEvent> for Application {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        // Occluded, timed out, or just reconfigured: retry
-                        // after a short sleep instead of spinning a core.
+                        // Occluded, timed out, or just reconfigured after an
+                        // outdated or lost surface: retry after a short sleep
+                        // instead of spinning a core.
                         let until =
                             std::time::Instant::now() + std::time::Duration::from_millis(100);
                         self.redraw_paused_until = Some(until);
@@ -409,11 +463,15 @@ impl ApplicationHandler<RenderEvent> for Application {
                 }
 
                 context.submit(encoder);
-                context.queue.present(frame.surface_texture);
+                // Reconfigures afterwards if the frame was suboptimal.
+                context.present(frame);
                 context.window.request_redraw();
             }
             WindowEvent::Destroyed => {
                 self.state = AppState::Failed;
+                // Nothing left to draw to; under `ControlFlow::Poll` the loop
+                // would otherwise spin forever.
+                event_loop.exit();
             }
             _ => {}
         }
@@ -426,6 +484,7 @@ impl ApplicationHandler<RenderEvent> for Application {
                 return;
             };
             self.pending_example = Some(example);
+            self.offscreen = None;
             self.state = AppState::New;
         }
     }

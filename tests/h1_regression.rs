@@ -2,11 +2,12 @@
 // Tests may unwrap, expect and assert (see [lints.clippy] in Cargo.toml).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_macros)]
 
-#[cfg(feature = "net-h2-server")]
-use sib::network::http::session::HAsyncService;
+#[cfg(feature = "net-ws-server")]
+use sib::network::http::session::WsSession;
 use sib::network::http::{
+    h1_session::H1Session,
     server::{H1Config, HFactory},
-    session::{HService, Session},
+    session::{BlockingSession, HService},
 };
 use std::{
     io::{Read, Write},
@@ -19,8 +20,8 @@ static INIT: Once = Once::new();
 
 struct EchoService;
 
-impl HService for EchoService {
-    fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl<S: BlockingSession> HService<S> for EchoService {
+    fn call(&self, session: &mut S) -> std::io::Result<()> {
         let method = session.req_method_str().unwrap_or_default().to_owned();
         let path = session.req_path();
         let body = session.req_body(Duration::from_secs(1))?;
@@ -36,17 +37,11 @@ impl HService for EchoService {
     }
 }
 
+/// The factory's async service; the H1 server never runs it, so it needs no
+/// `HAsyncService` impl.
 #[derive(Clone, Copy)]
 #[cfg(feature = "net-h2-server")]
 struct UnusedAsyncService;
-
-#[cfg(feature = "net-h2-server")]
-#[async_trait::async_trait(?Send)]
-impl HAsyncService for UnusedAsyncService {
-    async fn call<S: Session>(&self, _session: &mut S) -> std::io::Result<()> {
-        Err(std::io::Error::other("unused async service in H1 test"))
-    }
-}
 
 #[derive(Clone, Copy)]
 #[cfg(feature = "net-wt-server")]
@@ -91,7 +86,7 @@ impl HFactory for EchoFactory {
 
 struct ServiceFactory<S>(S);
 
-impl<S: HService + Clone + Send + Sync + 'static> HFactory for ServiceFactory<S> {
+impl<S: Clone + Send + Sync + 'static> HFactory for ServiceFactory<S> {
     type Service = S;
 
     #[cfg(feature = "net-h2-server")]
@@ -115,7 +110,7 @@ impl<S: HService + Clone + Send + Sync + 'static> HFactory for ServiceFactory<S>
     }
 }
 
-fn start_service<S: HService + Clone + Send + Sync + 'static>(
+fn start_service<S: for<'a> HService<H1Session<'a>> + Clone + Send + Sync + 'static>(
     service: S,
     cfg: H1Config,
 ) -> (String, may::coroutine::JoinHandle<()>) {
@@ -132,8 +127,8 @@ fn start_service<S: HService + Clone + Send + Sync + 'static>(
 #[derive(Clone)]
 struct FailPostService;
 
-impl HService for FailPostService {
-    fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl<S: BlockingSession> HService<S> for FailPostService {
+    fn call(&self, session: &mut S) -> std::io::Result<()> {
         if session.req_method() == http::Method::POST {
             session.header_str("X-Staged", "before-failure")?;
             return Err(std::io::Error::other("handler failed"));
@@ -246,8 +241,8 @@ Connection: keep-alive\r\n\
 fn h1_ignored_incomplete_body_closes_instead_of_reusing_socket() {
     struct NoBodyService;
 
-    impl HService for NoBodyService {
-        fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+    impl<S: BlockingSession> HService<S> for NoBodyService {
+        fn call(&self, session: &mut S) -> std::io::Result<()> {
             let rsp = bytes::Bytes::from_static(b"ok");
             session
                 .status_code(http::StatusCode::OK)
@@ -342,6 +337,11 @@ hello",
         !response.contains("POST /bad"),
         "invalid Content-Length request was served:\n{response}"
     );
+    // The client learns why, rather than seeing a reset.
+    assert!(
+        response.starts_with("HTTP/1.1 400 ") && response.contains("Connection: close\r\n"),
+        "no 400 before the close:\n{response}"
+    );
 }
 
 #[test]
@@ -368,6 +368,10 @@ hello!",
     assert!(
         !response.contains("POST /bad"),
         "conflicting Content-Length request was served:\n{response}"
+    );
+    assert!(
+        response.starts_with("HTTP/1.1 400 "),
+        "no 400 before the close:\n{response}"
     );
 }
 
@@ -434,8 +438,8 @@ fn h1_eom_without_body_terminates_the_header_block() {
     #[derive(Clone)]
     struct NoContentService;
 
-    impl HService for NoContentService {
-        fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+    impl<S: BlockingSession> HService<S> for NoContentService {
+        fn call(&self, session: &mut S) -> std::io::Result<()> {
             if session.req_path() == "/empty" {
                 return session.status_code(http::StatusCode::NO_CONTENT).eom();
             }
@@ -554,8 +558,8 @@ fn h1_stalled_partial_request_honors_io_timeout() {
 struct WsEchoService;
 
 #[cfg(feature = "net-ws-server")]
-impl HService for WsEchoService {
-    fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl<S: WsSession> HService<S> for WsEchoService {
+    fn call(&self, session: &mut S) -> std::io::Result<()> {
         use sib::network::http::ws::OpCode;
         session.ws_accept()?;
         loop {

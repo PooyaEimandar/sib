@@ -479,7 +479,8 @@ async fn validation_errors_do_not_reuse_a_cached_success_or_validator() {
             original.headers[header::ETAG].clone(),
         );
         let failed = response(&fixture, protocol, "plain.txt", Method::GET, headers, true).await;
-        assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+        // A directory is no file to serve: 404, not a server error.
+        assert_eq!(failed.status, StatusCode::NOT_FOUND);
         assert!(failed.body.is_empty());
         assert!(!failed.headers.contains_key(header::ETAG));
     }

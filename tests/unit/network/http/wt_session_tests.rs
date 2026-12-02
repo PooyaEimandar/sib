@@ -221,3 +221,42 @@ async fn bounded_send_queue_drops_old_datagrams_and_keeps_latest() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_read_fills_an_empty_buffer_with_capacity_and_ends_with_zero() {
+    with_session_pair(TransportConfig::default(), |server, client| async move {
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all_for_test(b"hello webtransport").await;
+        send.finish().await.unwrap();
+
+        let mut recv = server.accept_uni().await.unwrap();
+        let mut received = Vec::new();
+        // A fresh `with_capacity` buffer must not read as the end of the stream.
+        let mut buf = bytes::BytesMut::with_capacity(4);
+        let n = recv.read(&mut buf).await.unwrap();
+        assert!((1..=4).contains(&n), "{n}");
+        assert_eq!(buf.len(), n);
+        received.extend_from_slice(&buf);
+        // A non-empty buffer is overwritten from the start, as before.
+        let mut zeroed = bytes::BytesMut::zeroed(5);
+        loop {
+            let n = recv.read(&mut zeroed).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(zeroed.len(), 5);
+            received.extend_from_slice(&zeroed[..n]);
+        }
+        assert_eq!(received, b"hello webtransport");
+    })
+    .await;
+}
+
+impl super::WtWriteStream {
+    async fn write_all_for_test(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = self.write(&Bytes::copy_from_slice(data)).await.unwrap();
+            data = &data[n..];
+        }
+    }
+}

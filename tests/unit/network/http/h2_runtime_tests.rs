@@ -1,5 +1,13 @@
 use super::*;
-use crate::network::http::session::{HAsyncService, Session};
+#[cfg(feature = "net-ws-server")]
+use crate::network::http::session::WsSessionAsync;
+use crate::network::http::{
+    h1_session_async::H1SessionAsync,
+    h2_session::H2Session,
+    session::{
+        BlockingSession, H1Streaming, H1StreamingAsync, H2Streaming, HAsyncService, Session,
+    },
+};
 use bytes::Bytes;
 use std::{
     io,
@@ -22,23 +30,9 @@ impl Drop for Guard {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
-#[async_trait::async_trait(?Send)]
-impl HAsyncService for Service {
-    async fn call<S: Session>(&self, session: &mut S) -> io::Result<()> {
-        #[cfg(feature = "net-ws-server")]
-        if session.is_ws() {
-            session.ws_accept_async().await?;
-            if session.req_path() != "/ws-echo" {
-                return Ok(());
-            }
-            loop {
-                let (op, payload, fin) = session.ws_read_async().await?;
-                if op == crate::network::http::ws::OpCode::Close {
-                    return Ok(());
-                }
-                session.ws_write_async(op, payload, fin).await?;
-            }
-        }
+impl Service {
+    /// The routes every session answers the same way.
+    async fn common<S: Session>(&self, session: &mut S) -> io::Result<()> {
         let body = match session.req_path().as_str() {
             "/hang" => {
                 self.live.fetch_add(1, Ordering::SeqCst);
@@ -55,20 +49,21 @@ impl HAsyncService for Service {
                 Bytes::from(data)
             }
             "/large" => Bytes::from(vec![b'x'; 100]),
+            // Answers, then has more to do; counts in `live` once that is done.
+            "/after-response" => {
+                session
+                    .header_str("content-length", "4")?
+                    .body(Bytes::from_static(b"done"))
+                    .eom_async()
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                self.live.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
             // Longer than the io_timeout of config().
             "/slow" => {
                 tokio::time::sleep(Duration::from_millis(600)).await;
                 Bytes::from_static(b"hello")
-            }
-            "/stream" => {
-                session.start_h1_streaming_async().await?;
-                session.send_h1_data_async(b"abc", false).await?;
-                return session.send_h1_data_async(b"def", true).await;
-            }
-            "/stream-no-content" => {
-                session.status_code(http::StatusCode::NO_CONTENT);
-                session.start_h1_streaming_async().await?;
-                return session.send_h1_data_async(b"abc", true).await;
             }
             "/staged-fail" => {
                 session.header_str("content-length", "100")?;
@@ -82,23 +77,6 @@ impl HAsyncService for Service {
                 )?;
                 Bytes::new()
             }
-            "/fixed-eom" => {
-                session.header_str("content-length", "4")?;
-                session.start_h1_streaming()?;
-                session.send_h1_data(b"abcd", false)?;
-                return session.eom();
-            }
-            "/retry-head" => {
-                // Ignore a failed head write and try to finish the response anyway.
-                let _ = session.start_h1_streaming_async().await;
-                return session.eom();
-            }
-            "/partial-stream" => {
-                session.header_str("content-length", "10")?;
-                session.start_h1_streaming_async().await?;
-                session.send_h1_data_async(b"abc", false).await?;
-                return Err(io::Error::other("handler failed mid-stream"));
-            }
             _ => Bytes::from_static(b"hello"),
         };
         session
@@ -106,6 +84,73 @@ impl HAsyncService for Service {
             .body(body)
             .eom_async()
             .await
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl HAsyncService<H2Session> for Service {
+    async fn call(&self, session: &mut H2Session) -> io::Result<()> {
+        match session.req_path().as_str() {
+            // Sends its head, then never finishes the body.
+            "/stream-hang" => {
+                let _stream = session.start_h2_streaming()?;
+                self.live.fetch_add(1, Ordering::SeqCst);
+                let _guard = Guard(self.live.clone());
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            _ => self.common(session).await,
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl<'a> HAsyncService<H1SessionAsync<'a>> for Service {
+    async fn call(&self, session: &mut H1SessionAsync<'a>) -> io::Result<()> {
+        #[cfg(feature = "net-ws-server")]
+        if session.is_ws() {
+            session.ws_accept_async().await?;
+            if session.req_path() != "/ws-echo" {
+                return Ok(());
+            }
+            loop {
+                let (op, payload, fin) = session.ws_read_async().await?;
+                if op == crate::network::http::ws::OpCode::Close {
+                    return Ok(());
+                }
+                session.ws_write_async(op, payload, fin).await?;
+            }
+        }
+        match session.req_path().as_str() {
+            "/stream" => {
+                session.start_h1_streaming_async().await?;
+                session.send_h1_data_async(b"abc", false).await?;
+                session.send_h1_data_async(b"def", true).await
+            }
+            "/stream-no-content" => {
+                session.status_code(http::StatusCode::NO_CONTENT);
+                session.start_h1_streaming_async().await?;
+                session.send_h1_data_async(b"abc", true).await
+            }
+            "/fixed-eom" => {
+                session.header_str("content-length", "4")?;
+                session.start_h1_streaming()?;
+                session.send_h1_data(b"abcd", false)?;
+                session.eom()
+            }
+            "/retry-head" => {
+                // Ignore a failed head write and try to finish the response anyway.
+                let _ = session.start_h1_streaming_async().await;
+                session.eom()
+            }
+            "/partial-stream" => {
+                session.header_str("content-length", "10")?;
+                session.start_h1_streaming_async().await?;
+                session.send_h1_data_async(b"abc", false).await?;
+                Err(io::Error::other("handler failed mid-stream"))
+            }
+            _ => self.common(session).await,
+        }
     }
 }
 fn service() -> Service {
@@ -941,4 +986,310 @@ async fn h1_413_keeps_reading_the_unwanted_body_before_it_closes() {
     };
     let (result, ()) = tokio::join!(run, verify);
     result.unwrap();
+}
+
+/// Wait until `live` reaches `want`, failing after a second.
+async fn live_reaches(live: &AtomicUsize, want: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while live.load(Ordering::SeqCst) != want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "live handlers stuck at {}, want {want}",
+            live.load(Ordering::SeqCst)
+        )
+    });
+}
+
+/// Serve HTTP/2 over a pipe with `cfg`; return the client, its connection
+/// task, the server task and the live-handler count.
+async fn h2_pair(
+    cfg: H2Config,
+) -> (
+    h2::client::SendRequest<Bytes>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<io::Result<()>>,
+    Arc<AtomicUsize>,
+) {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let svc = service();
+    let live = svc.live.clone();
+    let run = tokio::task::spawn_local(async move {
+        serve_h2(
+            server,
+            svc,
+            &cfg,
+            "127.0.0.1".parse().unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+    let (sender, connection) = h2::client::handshake(client).await.unwrap();
+    let connection = tokio::task::spawn_local(async move {
+        let _ = connection.await;
+    });
+    (sender, connection, run, live)
+}
+
+async fn h2_get_status(sender: h2::client::SendRequest<Bytes>, path: &str) -> http::StatusCode {
+    let mut sender = sender.ready().await.unwrap();
+    let (response, _) = sender
+        .send_request(
+            http::Request::get(format!("https://localhost{path}"))
+                .body(())
+                .unwrap(),
+            true,
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .status()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h2_rapid_reset_drops_each_handler_before_the_next_stream() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut sender, _connection, run, live) = h2_pair(H2Config {
+                io_timeout: Duration::from_secs(2),
+                ..config()
+            })
+            .await;
+            // Far past h2's pre-accept reset budget (20 by default).
+            for _ in 0..100 {
+                sender = sender.ready().await.unwrap();
+                let (_response, mut stream) = sender
+                    .send_request(
+                        http::Request::get("https://localhost/hang")
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                live_reaches(&live, 1).await;
+                stream.send_reset(h2::Reason::CANCEL);
+                // The slow handler is dropped once the client resets its stream.
+                live_reaches(&live, 0).await;
+            }
+            assert_eq!(h2_get_status(sender, "/").await, http::StatusCode::OK);
+            run.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h2_reset_streams_cannot_run_more_handlers_than_max_concurrent_streams() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut sender, _connection, run, live) = h2_pair(H2Config {
+                io_timeout: Duration::from_secs(2),
+                max_concurrent_streams: 4,
+                ..config()
+            })
+            .await;
+            let mut heads = 0;
+            for _ in 0..12 {
+                sender = sender.ready().await.unwrap();
+                let (response, mut stream) = sender
+                    .send_request(
+                        http::Request::get("https://localhost/stream-hang")
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                // The handler has sent its head, so the reset leaves it running,
+                // but h2 already counts the stream as closed.
+                if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(200), response).await
+                {
+                    heads += 1;
+                }
+                stream.send_reset(h2::Reason::CANCEL);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(heads, 4);
+            assert_eq!(live.load(Ordering::SeqCst), 4);
+            run.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_io_timeout_means_no_limit_for_h2_and_h1() {
+    let cfg = H2Config {
+        io_timeout: Duration::ZERO,
+        ..Default::default()
+    };
+    let (reply, result) = h1_exchange(
+        &cfg,
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    result.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let (sender, _connection, run, _live) = h2_pair(cfg).await;
+            // Previously the handshake and idle clocks expired at once.
+            assert_eq!(h2_get_status(sender, "/").await, http::StatusCode::OK);
+            run.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h1_body_trickled_within_io_timeout_still_has_an_overall_deadline() {
+    let cfg = config();
+    let (mut client, server) = tokio::io::duplex(8192);
+    let run = serve_h1(
+        server,
+        service(),
+        &cfg,
+        "127.0.0.1".parse().unwrap(),
+        CancellationToken::new(),
+    );
+    let verify = async {
+        client
+            .write_all(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\n")
+            .await
+            .unwrap();
+        // Each byte well within io_timeout (250 ms), the body well past it.
+        for _ in 0..12 {
+            if client.write_all(b"x").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut reply = Vec::new();
+        let _ = client.read_to_end(&mut reply).await;
+        reply
+    };
+    let started = std::time::Instant::now();
+    let (result, reply) = tokio::join!(run, verify);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incoming_bytes_do_not_reset_a_stalled_writes_clock() {
+    // The peer never reads, so the write stalls; it keeps sending, though.
+    let (mut client, server) = tokio::io::duplex(16);
+    let (mut reader, mut writer) =
+        tokio::io::split(IdleIo::new(server, Duration::from_millis(200)));
+    let write = async { writer.write_all(&[0u8; 1024]).await };
+    let read = async {
+        let mut buf = [0u8; 16];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let trickle = async {
+        for _ in 0..40 {
+            if client.write_all(b"x").await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let stalled = async {
+        // Whichever half polls the expired clock first reports it.
+        tokio::select! {
+            r = write => r,
+            r = read => r,
+        }
+    };
+    // The trickle alone would keep the clock fresh for two seconds.
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::select! {
+            r = stalled => r,
+            () = trickle => panic!("the trickle ended first"),
+        }
+    })
+    .await
+    .expect("the stalled write was never timed out");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn accept_backoff_doubles_from_5ms_to_1s_and_resets() {
+    let mut backoff = AcceptBackoff::default();
+    let delays: Vec<_> = (0..10).map(|_| backoff.next_delay().as_millis()).collect();
+    assert_eq!(delays, [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+    backoff.succeeded();
+    let started = std::time::Instant::now();
+    backoff
+        .failed(&io::Error::other("too many open files"))
+        .await;
+    assert!(started.elapsed() >= Duration::from_millis(5));
+    assert_eq!(backoff.next_delay(), Duration::from_millis(10));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h2_reset_after_the_response_does_not_cancel_the_handlers_remaining_work() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (sender, _connection, run, live) = h2_pair(H2Config {
+                io_timeout: Duration::from_secs(2),
+                ..config()
+            })
+            .await;
+            let mut sender = sender.ready().await.unwrap();
+            // The request side stays open, so the stream is not closed yet
+            // when the response ends and the reset is a valid frame.
+            let (response, mut stream) = sender
+                .send_request(
+                    http::Request::get("https://localhost/after-response")
+                        .body(())
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(1), response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            stream.send_reset(h2::Reason::CANCEL);
+            // The handler still finishes what it does after its response.
+            live_reaches(&live, 1).await;
+            run.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn huge_io_timeout_means_no_limit_instead_of_a_panic() {
+    let cfg = H2Config {
+        io_timeout: Duration::MAX,
+        ..Default::default()
+    };
+    // The header and body deadlines and the idle clock all add io_timeout
+    // to the current time.
+    let (reply, result) = h1_exchange(
+        &cfg,
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+    .await;
+    result.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert!(reply.ends_with("hello"), "{reply}");
+
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let (sender, _connection, run, _live) = h2_pair(cfg).await;
+            assert_eq!(h2_get_status(sender, "/").await, http::StatusCode::OK);
+            run.abort();
+        })
+        .await;
 }

@@ -1,4 +1,4 @@
-use crate::network::http::session::Session;
+use crate::network::http::session::{BlockingSession, H1Streaming, Session};
 use bytes::{Buf, BytesMut};
 use http::{HeaderName, HeaderValue};
 use std::io::{self, Read, Write};
@@ -14,10 +14,87 @@ const CRLF: &[u8] = b"\r\n";
 pub(crate) const BUF_LEN: usize = 8 * 4096;
 pub(crate) const MAX_HEADERS: usize = 32;
 pub(crate) const MAX_REQUEST_HEADER_LEN: usize = 64 * 1024;
+/// A connection buffer that grew past this for one large request or
+/// response is swapped for a `BUF_LEN` one before the next request, so an
+/// idle keep-alive connection does not hold on to it.
+pub(crate) const MAX_KEPT_BUF_LEN: usize = 4 * BUF_LEN;
+
+/// Swap `buf` for a fresh `BUF_LEN` buffer holding the same bytes when
+/// `capacity`, its size before any of it was consumed, passed
+/// `MAX_KEPT_BUF_LEN` and few bytes are left to copy.
+pub(crate) fn shrink_buf(buf: &mut BytesMut, capacity: usize) {
+    if capacity > MAX_KEPT_BUF_LEN && buf.len() <= BUF_LEN {
+        let mut fresh = BytesMut::with_capacity(BUF_LEN);
+        fresh.extend_from_slice(buf);
+        *buf = fresh;
+    }
+}
+
+const H1_400_RESPONSE: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const H1_431_RESPONSE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const H1_501_RESPONSE: &[u8] =
+    b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// A request the server answers itself, with a whole `response` that closes
+/// the connection, instead of passing it to the handler.
+#[derive(Debug)]
+pub(crate) struct Rejected {
+    response: &'static [u8],
+    reason: String,
+}
+
+impl Rejected {
+    fn error(response: &'static [u8], reason: impl Into<String>) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            Self {
+                response,
+                reason: reason.into(),
+            },
+        )
+    }
+
+    /// The response to send if `error` rejects a request.
+    pub(crate) fn response(error: &io::Error) -> Option<&'static [u8]> {
+        error
+            .get_ref()?
+            .downcast_ref::<Self>()
+            .map(|rejected| rejected.response)
+    }
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+fn bad_request(reason: impl Into<String>) -> io::Error {
+    Rejected::error(H1_400_RESPONSE, reason)
+}
+
+/// RFC 9110 `token`, as a header name must be.
+fn is_token(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// A header value as `HeaderValue` accepts it: no control bytes but HTAB, so
+/// no CR, LF or NUL that could end the header line early.
+fn is_field_value(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
 
 #[cfg(feature = "net-ws-server")]
 #[inline]
-fn drain_nb<W: Write>(w: &mut W, buf: &mut BytesMut) -> io::Result<()> {
+fn drain_nb<W: Write + ?Sized>(w: &mut W, buf: &mut BytesMut) -> io::Result<()> {
     use std::io::ErrorKind;
 
     while !buf.is_empty() {
@@ -42,7 +119,7 @@ fn drain_nb<W: Write>(w: &mut W, buf: &mut BytesMut) -> io::Result<()> {
 }
 
 /// Write `parts` back to back, retrying short writes; yields to may on WouldBlock.
-fn write_parts<W: Write>(w: &mut W, parts: &[&[u8]]) -> io::Result<()> {
+fn write_parts<W: Write + ?Sized>(w: &mut W, parts: &[&[u8]]) -> io::Result<()> {
     use std::io::{ErrorKind, IoSlice};
 
     let (mut part, mut off) = (0, 0);
@@ -132,7 +209,9 @@ enum Rsp {
     Broken,
     /// Completely written or queued; `close` when the connection must close after it.
     Done { close: bool },
-    /// The connection switched to WebSocket.
+    /// The connection switched to WebSocket. Matched everywhere, but only
+    /// `ws_accept` builds it.
+    #[cfg_attr(not(feature = "net-ws-server"), allow(dead_code))]
     Upgraded,
 }
 
@@ -143,8 +222,8 @@ pub(crate) enum Settled {
     Reuse,
     /// The response is complete, but it must be the last one.
     Close,
-    /// The response is broken or missing (a `500` is queued if nothing was
-    /// sent); the connection must close.
+    /// Part of the response is on the wire and it cannot be completed; the
+    /// connection must be dropped without a clean close.
     Abort,
 }
 
@@ -158,12 +237,15 @@ struct Head {
     close: bool,
 }
 
-pub struct H1Session<'buf, 'stream, S>
-where
-    S: Read + Write,
-    'buf: 'stream,
-{
-    peer_addr: &'stream IpAddr,
+/// The connection an [`H1Session`] reads from and writes to, whatever its
+/// transport (plain TCP, TLS, or a test stream).
+pub(crate) trait H1Io: Read + Write {}
+
+impl<T: Read + Write> H1Io for T {}
+
+/// One request on the `may` HTTP/1.1 server (`start_h1`, `start_h1_tls`).
+pub struct H1Session<'a> {
+    peer_addr: &'a IpAddr,
     method: Option<String>,
     // the raw request target, query included
     path: String,
@@ -174,45 +256,37 @@ where
     // response status code, 0 until one is set
     status: u16,
     // request buffer
-    req_buf: &'buf mut BytesMut,
+    req_buf: &'a mut BytesMut,
     // request body size parsed from Content-Length
     content_length: usize,
     // length of response headers (those you append with header/header_str)
     rsp_headers_len: usize,
     // buffer for response (your headers + blank line + body) OR ws send queue after upgrade
-    rsp_buf: &'buf mut BytesMut,
+    rsp_buf: &'a mut BytesMut,
     // stream to write to
-    stream: &'stream mut S,
+    stream: &'a mut dyn H1Io,
     // status line + Server + Date + CRLF (tiny, on-stack); empty until a status is set
     status_buf: heapless::Vec<u8, 192>,
     // state of this request's response
     rsp: Rsp,
     // rsp_buf bytes queued by earlier complete responses
     rsp_start: usize,
+    // req_body_async already returned the body
+    req_body_taken: bool,
 }
 
 #[async_trait::async_trait(?Send)]
-impl<'buf, 'stream, S> Session for H1Session<'buf, 'stream, S>
-where
-    S: Read + Write,
-{
+impl Session for H1Session<'_> {
     #[inline]
     fn peer_addr(&self) -> &IpAddr {
         self.peer_addr
     }
 
+    /// The authority of an absolute-form or CONNECT target, which RFC 9112
+    /// §3.2.2 puts before Host, else the Host header.
     #[inline]
     fn req_host(&self) -> Option<(String, Option<u16>)> {
         use super::server::parse_authority;
-        if let Some(host) = self
-            .headers
-            .iter()
-            .find(|(name, _)| name == http::header::HOST)
-            .and_then(|(_, value)| value.to_str().ok())
-            && let Some(a) = parse_authority(host.trim())
-        {
-            return Some(a);
-        }
         if matches!(self.method.as_deref(), Some("CONNECT"))
             && let Some(a) = parse_authority(self.path.trim())
         {
@@ -221,12 +295,16 @@ where
         if let Some((scheme, rest)) = self.path.split_once("://")
             && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         {
-            let auth_end = rest.find('/').unwrap_or(rest.len());
+            let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
             if let Some(a) = parse_authority(rest[..auth_end].trim()) {
                 return Some(a);
             }
         }
-        None
+        self.headers
+            .iter()
+            .find(|(name, _)| name == http::header::HOST)
+            .and_then(|(_, value)| value.to_str().ok())
+            .and_then(|host| parse_authority(host.trim()))
     }
 
     #[inline]
@@ -289,87 +367,16 @@ where
         None
     }
 
-    #[inline]
-    fn req_body(&mut self, timeout: std::time::Duration) -> io::Result<&[u8]> {
-        let content_length = self.content_length;
-        if content_length == 0 {
-            return Ok(&[]);
-        }
-
-        if self.req_buf.len() >= content_length {
-            return Ok(&self.req_buf[..content_length]);
-        }
-
-        // Grow with the bytes that arrive, not the declared length.
-        const READ_WINDOW: usize = 64 * 1024;
-        self.req_buf
-            .reserve((content_length - self.req_buf.len()).min(READ_WINDOW));
-
-        let deadline = std::time::Instant::now() + timeout;
-
-        while self.req_buf.len() < content_length {
-            if std::time::Instant::now() > deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "body read timed out",
-                ));
-            }
-
-            // Read into zeroed bytes: a `&mut [u8]` over the spare capacity
-            // would be uninitialised memory, which `Read` may not be given.
-            let filled = self.req_buf.len();
-            let window = (content_length - filled).min(READ_WINDOW);
-            self.req_buf.resize(filled + window, 0);
-            let result = self.stream.read(&mut self.req_buf[filled..]);
-            let n = result.as_ref().map_or(0, |n| *n);
-            self.req_buf.truncate(filled + n);
-
-            match result {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "connection closed before body fully read",
-                    ));
-                }
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    may::coroutine::yield_now();
-                }
-                Err(e) => return Err(e),
-            }
-
-            if self.req_buf.len().is_multiple_of(1024) {
-                may::coroutine::yield_now();
-            }
-        }
-
-        Ok(&self.req_buf[..content_length])
-    }
-
+    /// The whole body in one call, as `req_body` reads it, then `None`.
     #[inline]
     async fn req_body_async(
         &mut self,
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
     ) -> Option<std::io::Result<bytes::Bytes>> {
-        None
-    }
-
-    /// Queue `status`, a complete raw response, as this request's answer.
-    #[inline]
-    fn write_all_eom(&mut self, status: &[u8]) -> std::io::Result<()> {
-        if !matches!(self.rsp, Rsp::Staging { .. }) {
-            return Err(std::io::Error::other("response already started"));
+        if std::mem::replace(&mut self.req_body_taken, true) {
+            return None;
         }
-        // Staged headers belong to no status line; the raw response replaces them.
-        self.rsp_buf.truncate(self.rsp_start);
-        self.rsp_buf.extend_from_slice(status);
-        self.rsp_start = self.rsp_buf.len();
-        self.status_buf.clear();
-        self.rsp_headers_len = 0;
-        self.rsp = Rsp::Done {
-            close: !self.keep_alive || raw_response_closes(status),
-        };
-        Ok(())
+        Some(self.req_body(timeout).map(bytes::Bytes::copy_from_slice))
     }
 
     // build only the status + fixed headers into tiny status_buf
@@ -396,105 +403,6 @@ where
             .ok();
         self.status_buf.extend_from_slice(CRLF).ok();
         self
-    }
-
-    /// Send the head now; the body follows with `send_h1_data`. Without a
-    /// Content-Length or Transfer-Encoding header the body ends when the
-    /// connection closes. A response that has no body (HEAD, 1xx, 204, 304)
-    /// drops the data it is given.
-    fn start_h1_streaming(&mut self) -> std::io::Result<()> {
-        let Rsp::Staging { body_at, framing } = self.rsp else {
-            return Err(std::io::Error::other(
-                "start_h1_streaming called after the response started",
-            ));
-        };
-
-        if self.status_buf.is_empty() {
-            // If caller forgot, keep your safety net:
-            self.status_code(http::StatusCode::OK);
-        }
-
-        let head = self.finish_head(body_at, framing, true)?;
-        self.flush_response(&head)?;
-        self.rsp = Rsp::Streaming {
-            body: head.body,
-            close: head.close,
-        };
-        Ok(())
-    }
-
-    async fn start_h1_streaming_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h1_streaming_async is not supported in H1Session",
-        ))
-    }
-
-    #[cfg(feature = "net-h2-server")]
-    #[inline]
-    fn start_h2_streaming(&mut self) -> std::io::Result<super::h2_session::H2Stream> {
-        Err(std::io::Error::other(
-            "start_h2_streaming is not supported in H1Session",
-        ))
-    }
-
-    #[inline]
-    async fn start_h3_streaming(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h3_streaming is not supported in H1Session",
-        ))
-    }
-
-    fn send_h1_data(&mut self, chunk: &[u8], end_stream: bool) -> std::io::Result<()> {
-        let Rsp::Streaming { body, close } = self.rsp else {
-            // Safer to fail fast instead of implicitly starting:
-            return Err(std::io::Error::other(
-                "send_h1_data called before start_h1_streaming",
-            ));
-        };
-
-        let body = match body {
-            StreamBody::Empty => body,
-            StreamBody::Length(left) => {
-                let len = chunk.len() as u64;
-                if len > left {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "stream exceeds Content-Length",
-                    ));
-                }
-                write_parts(self.stream, &[chunk])?;
-                StreamBody::Length(left - len)
-            }
-            StreamBody::Chunked | StreamBody::UntilClose => {
-                write_parts(self.stream, &[chunk])?;
-                body
-            }
-        };
-        self.rsp = Rsp::Streaming { body, close };
-
-        if end_stream {
-            // end of response; ready for next request on keep-alive
-            self.finish_stream()?;
-        }
-
-        Ok(())
-    }
-
-    async fn send_h1_data_async(&mut self, _data: &[u8], _last: bool) -> io::Result<()> {
-        Err(io::Error::other(
-            "send_h1_data_async is not supported in H1Session",
-        ))
-    }
-
-    #[inline]
-    async fn send_h3_data(
-        &mut self,
-        _chunk: bytes::Bytes,
-        _end_stream: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h3_data is not supported in H1Session",
-        ))
     }
 
     // headers go straight into rsp_buf
@@ -546,6 +454,83 @@ where
         self
     }
 
+    /// Completes at once: `eom` writes the response, yielding the coroutine
+    /// while the socket is not writable.
+    #[inline]
+    async fn eom_async(&mut self) -> std::io::Result<()> {
+        self.eom()
+    }
+}
+
+impl BlockingSession for H1Session<'_> {
+    #[inline]
+    fn req_body(&mut self, timeout: std::time::Duration) -> io::Result<&[u8]> {
+        let content_length = self.content_length;
+        if content_length == 0 {
+            return Ok(&[]);
+        }
+
+        if self.req_buf.len() >= content_length {
+            return Ok(&self.req_buf[..content_length]);
+        }
+
+        // Grow with the bytes that arrive, not the declared length.
+        const READ_WINDOW: usize = 64 * 1024;
+        self.req_buf
+            .reserve((content_length - self.req_buf.len()).min(READ_WINDOW));
+
+        // A timeout too large to add to the clock means no deadline.
+        let deadline = std::time::Instant::now().checked_add(timeout);
+
+        while self.req_buf.len() < content_length {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() > deadline) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "body read timed out",
+                ));
+            }
+
+            // Read into zeroed bytes: a `&mut [u8]` over the spare capacity
+            // would be uninitialised memory, which `Read` may not be given.
+            let filled = self.req_buf.len();
+            let window = (content_length - filled).min(READ_WINDOW);
+            self.req_buf.resize(filled + window, 0);
+            let result = self.stream.read(&mut self.req_buf[filled..]);
+            let n = result.as_ref().map_or(0, |n| *n);
+            self.req_buf.truncate(filled + n);
+
+            match result {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed before body fully read",
+                    ));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    may::coroutine::yield_now();
+                }
+                Err(e) => return Err(e),
+            }
+
+            if self.req_buf.len().is_multiple_of(1024) {
+                may::coroutine::yield_now();
+            }
+        }
+
+        Ok(&self.req_buf[..content_length])
+    }
+
+    #[inline]
+    fn write_all_eom(&mut self, status: &[u8]) -> std::io::Result<()> {
+        if !matches!(self.rsp, Rsp::Staging { .. }) {
+            return Err(std::io::Error::other("response already started"));
+        }
+        let status = http::StatusCode::from_bytes(status)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        self.status_code(status).eom()
+    }
+
     /// Send the staged response in one vectored write, after any responses
     /// queued for earlier pipelined requests. Without a Content-Length header
     /// one is added for the staged body; a HEAD, 1xx, 204 or 304 response
@@ -572,15 +557,73 @@ where
         self.rsp = Rsp::Done { close: head.close };
         Ok(())
     }
+}
 
-    #[inline]
-    async fn eom_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "eom_async is not supported in H1Session",
-        ))
+impl H1Streaming for H1Session<'_> {
+    /// Send the head now; the body follows with `send_h1_data`. Without a
+    /// Content-Length or Transfer-Encoding header the body ends when the
+    /// connection closes. A response that has no body (HEAD, 1xx, 204, 304)
+    /// drops the data it is given.
+    fn start_h1_streaming(&mut self) -> std::io::Result<()> {
+        let Rsp::Staging { body_at, framing } = self.rsp else {
+            return Err(std::io::Error::other(
+                "start_h1_streaming called after the response started",
+            ));
+        };
+
+        if self.status_buf.is_empty() {
+            // If caller forgot, keep your safety net:
+            self.status_code(http::StatusCode::OK);
+        }
+
+        let head = self.finish_head(body_at, framing, true)?;
+        self.flush_response(&head)?;
+        self.rsp = Rsp::Streaming {
+            body: head.body,
+            close: head.close,
+        };
+        Ok(())
     }
 
-    #[cfg(feature = "net-ws-server")]
+    fn send_h1_data(&mut self, chunk: &[u8], end_stream: bool) -> std::io::Result<()> {
+        let Rsp::Streaming { body, close } = self.rsp else {
+            // Safer to fail fast instead of implicitly starting:
+            return Err(std::io::Error::other(
+                "send_h1_data called before start_h1_streaming",
+            ));
+        };
+
+        let body = match body {
+            StreamBody::Empty => body,
+            StreamBody::Length(left) => {
+                let len = chunk.len() as u64;
+                if len > left {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "stream exceeds Content-Length",
+                    ));
+                }
+                write_parts(self.stream, &[chunk])?;
+                StreamBody::Length(left - len)
+            }
+            StreamBody::Chunked | StreamBody::UntilClose => {
+                write_parts(self.stream, &[chunk])?;
+                body
+            }
+        };
+        self.rsp = Rsp::Streaming { body, close };
+
+        if end_stream {
+            // end of response; ready for next request on keep-alive
+            self.finish_stream()?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(feature = "net-ws-server")]
+impl crate::network::http::session::WsSession for H1Session<'_> {
     #[inline]
     fn is_ws(&self) -> bool {
         ws::is_h1_ws_upgrade(&self.req_method(), &self.req_headers())
@@ -589,7 +632,6 @@ where
     /// Answer a WebSocket upgrade with `101`. A request that is not one gets a
     /// `400` that closes the connection, and an error, so the handler does not
     /// go on to read frames from it.
-    #[cfg(feature = "net-ws-server")]
     #[inline]
     fn ws_accept(&mut self) -> std::io::Result<()> {
         if !matches!(self.rsp, Rsp::Staging { .. }) {
@@ -599,7 +641,13 @@ where
         }
         let headers = self.req_headers();
         let key = match headers.get("sec-websocket-key") {
-            Some(key) if ws::is_h1_ws_upgrade(&self.req_method(), &headers) => key,
+            // A body would be read as frames, so an upgrade has none.
+            Some(key)
+                if self.content_length == 0
+                    && ws::is_h1_ws_upgrade(&self.req_method(), &headers) =>
+            {
+                key
+            }
             _ => {
                 self.rsp_buf.truncate(self.rsp_start);
                 self.rsp_headers_len = 0;
@@ -649,9 +697,10 @@ where
             &[&self.rsp_buf[..self.rsp_start], resp.as_bytes()],
         )?;
 
-        // After upgrade, switch to WS mode with clean buffers/state
+        // After upgrade, switch to WS mode with clean buffers/state. Bytes
+        // read past the handshake are the first frames, as H1SessionAsync
+        // keeps them too (ws_seed).
         self.rsp = Rsp::Upgraded;
-        self.req_buf.clear();
         self.rsp_buf.clear();
         self.rsp_start = 0;
         self.status_buf.clear();
@@ -660,15 +709,15 @@ where
         Ok(())
     }
 
-    #[cfg(feature = "net-ws-server")]
     #[inline]
     fn ws_read(&mut self) -> std::io::Result<(ws::OpCode, bytes::Bytes, bool)> {
-        const MAX_BUFFERED: usize = BUF_LEN + 64 * 1024;
+        use crate::network::http::session::MAX_WS_FRAME_BYTES;
+        const MAX_BUFFERED: usize = MAX_WS_FRAME_BYTES + 64 * 1024;
         self.ensure_upgraded()?;
 
         loop {
             // Try parse from already-buffered bytes
-            let frame = ws::try_parse_frame(self.req_buf, BUF_LEN).map_err(|error| {
+            let frame = ws::try_parse_frame(self.req_buf, MAX_WS_FRAME_BYTES).map_err(|error| {
                 // The sync server only hard-closes on ConnectionAborted.
                 // A WebSocket protocol error must not resume HTTP processing.
                 io::Error::new(io::ErrorKind::ConnectionAborted, error)
@@ -693,7 +742,6 @@ where
         }
     }
 
-    #[cfg(feature = "net-ws-server")]
     #[inline]
     fn ws_write(
         &mut self,
@@ -711,7 +759,6 @@ where
         drain_nb(self.stream, self.rsp_buf)
     }
 
-    #[cfg(feature = "net-ws-server")]
     #[inline]
     fn ws_close(&mut self, reason: Option<&bytes::Bytes>) -> std::io::Result<()> {
         self.ensure_upgraded()?;
@@ -750,47 +797,9 @@ where
 
         drain_nb(self.stream, self.rsp_buf)
     }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_accept_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_accept_async is not supported in H1Session, use ws_accept instead",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_read_async(
-        &mut self,
-    ) -> std::io::Result<(crate::network::http::ws::OpCode, bytes::Bytes, bool)> {
-        Err(std::io::Error::other(
-            "ws_read_async is not supported in H1Session, use ws_read instead",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_write_async(
-        &mut self,
-        _op: crate::network::http::ws::OpCode,
-        _payload: bytes::Bytes,
-        _fin: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_write_async is not supported in H1Session, use ws_write instead",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_close_async(&mut self, _reason: Option<bytes::Bytes>) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_close_async is not supported in H1Session, use ws_close instead",
-        ))
-    }
 }
 
-impl<'buf, 'stream, S> H1Session<'buf, 'stream, S>
-where
-    S: Read + Write,
-{
+impl H1Session<'_> {
     #[inline]
     pub(crate) fn finish_request(&mut self) -> io::Result<bool> {
         if self.content_length == 0 {
@@ -801,14 +810,17 @@ where
             return Ok(true);
         }
 
+        // The body may have grown the buffer; measure before consuming it.
+        let capacity = self.req_buf.capacity();
         self.req_buf.advance(self.content_length);
         self.content_length = 0;
+        shrink_buf(self.req_buf, capacity);
         Ok(false)
     }
 
     /// Called after the handler returned. Drops a response it left unfinished,
-    /// queues a `500` if nothing reached the client, and says whether the
-    /// connection can carry another request.
+    /// queues a `500` that closes the connection if nothing reached the
+    /// client, and says whether the connection can carry another request.
     /// `failed`: the handler returned an error.
     pub(crate) fn settle(&mut self, failed: bool) -> Settled {
         match self.rsp {
@@ -839,13 +851,15 @@ where
                 Settled::Abort
             }
             // Unanswered (handler error or a missing eom): staged headers have no
-            // status line yet, so they must never reach the wire.
+            // status line yet, so they must never reach the wire. The 500 is
+            // complete, so the connection closes cleanly after it.
             Rsp::Staging { .. } => {
                 self.rsp_buf.truncate(self.rsp_start);
                 self.rsp_buf.extend_from_slice(
                     b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
-                Settled::Abort
+                self.rsp = Rsp::Done { close: true };
+                Settled::Close
             }
         }
     }
@@ -860,7 +874,9 @@ where
     }
 
     /// Append a header line to the staged response and note how it frames the
-    /// body and whether it closes the connection.
+    /// body and whether it closes the connection. A name that is not a token,
+    /// or a value with a control byte such as CR or LF, fails with
+    /// `InvalidInput`: written as is, it could add header lines of its own.
     fn stage_header(&mut self, name: &str, value: &[u8]) -> io::Result<()> {
         let Rsp::Staging {
             body_at: None,
@@ -871,6 +887,18 @@ where
                 "response headers must come before the body and the response",
             ));
         };
+        if !is_token(name.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid header name",
+            ));
+        }
+        if !is_field_value(value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid header value",
+            ));
+        }
         if self.rsp_headers_len >= MAX_HEADERS {
             return Err(io::Error::new(
                 io::ErrorKind::ArgumentListTooLong,
@@ -915,8 +943,10 @@ where
     ///   Transfer-Encoding and, from `eom`, gets the length of the staged body
     ///   when it has no Content-Length.
     /// - Otherwise `eom` adds the Content-Length of the staged body, or fails
-    ///   if a staged one disagrees with it. A stream without a length or
-    ///   Transfer-Encoding ends when the connection closes.
+    ///   if a staged one disagrees with it or Transfer-Encoding was staged
+    ///   (`check_h1_buffered_framing`). A stream with Transfer-Encoding is
+    ///   framed by the handler; one without it or a length ends when the
+    ///   connection closes. Content-Length and Transfer-Encoding together fail.
     /// - The connection closes after the response when the request asked for
     ///   that (`Connection: close`, or HTTP/1.0 without keep-alive), when the
     ///   response says `Connection: close`, or when only closing ends the body.
@@ -959,6 +989,21 @@ where
                 write!(extra, "Content-Length: {staged_body}\r\n").map_err(too_long)?;
             }
             StreamBody::Empty
+        } else if framing.chunked && framing.length.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Content-Length and Transfer-Encoding together",
+            ));
+        } else if !streaming {
+            crate::network::http::session::check_h1_buffered_framing(
+                framing.length,
+                framing.chunked,
+                staged_body,
+            )?;
+            if framing.length.is_none() {
+                write!(extra, "Content-Length: {staged_body}\r\n").map_err(too_long)?;
+            }
+            StreamBody::Length(0)
         } else if framing.chunked {
             StreamBody::Chunked
         } else if let Some(length) = framing.length {
@@ -968,18 +1013,9 @@ where
                     "body is longer than its Content-Length",
                 )
             })?;
-            if !streaming && remaining != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "body is shorter than its Content-Length",
-                ));
-            }
             StreamBody::Length(remaining)
-        } else if streaming {
-            StreamBody::UntilClose
         } else {
-            write!(extra, "Content-Length: {staged_body}\r\n").map_err(too_long)?;
-            StreamBody::Length(0)
+            StreamBody::UntilClose
         };
 
         let close = !self.keep_alive || framing.close || body == StreamBody::UntilClose;
@@ -1108,32 +1144,13 @@ fn parse_length(value: &[u8]) -> Option<u64> {
     std::str::from_utf8(value).ok()?.parse().ok()
 }
 
-/// Whether a complete raw response has a `Connection: close` header.
-fn raw_response_closes(raw: &[u8]) -> bool {
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(raw.len());
-    raw[..head_end].split(|&b| b == b'\n').skip(1).any(|line| {
-        match line.iter().position(|&b| b == b':') {
-            Some(colon) => {
-                line[..colon]
-                    .trim_ascii()
-                    .eq_ignore_ascii_case(b"connection")
-                    && has_token(&line[colon + 1..], b"close")
-            }
-            None => false,
-        }
-    })
-}
-
 /// Parse the next buffered request, with the default body limit.
-pub fn new_session<'buf, 'stream, S>(
-    stream: &'stream mut S,
-    peer_addr: &'stream IpAddr,
-    req_buf: &'buf mut BytesMut,
-    rsp_buf: &'buf mut BytesMut,
-) -> io::Result<Option<H1Session<'buf, 'stream, S>>>
+pub fn new_session<'a, S>(
+    stream: &'a mut S,
+    peer_addr: &'a IpAddr,
+    req_buf: &'a mut BytesMut,
+    rsp_buf: &'a mut BytesMut,
+) -> io::Result<Option<H1Session<'a>>>
 where
     S: Read + Write,
 {
@@ -1147,16 +1164,19 @@ where
 }
 
 /// Parse the next buffered request. A `Content-Length` over
-/// `max_request_body_bytes` fails with [`RequestBodyTooLarge`].
+/// `max_request_body_bytes` fails with [`RequestBodyTooLarge`]. A request the
+/// server must answer itself (malformed, a head too large, a Transfer-Encoding,
+/// a missing, repeated or invalid Host) fails with an `InvalidData` error
+/// that carries the 400, 431 or 501 response the server sends for it.
 ///
 /// [`RequestBodyTooLarge`]: crate::network::http::session::RequestBodyTooLarge
-pub fn new_session_with_limit<'buf, 'stream, S>(
-    stream: &'stream mut S,
-    peer_addr: &'stream IpAddr,
-    req_buf: &'buf mut BytesMut,
-    rsp_buf: &'buf mut BytesMut,
+pub fn new_session_with_limit<'a, S>(
+    stream: &'a mut S,
+    peer_addr: &'a IpAddr,
+    req_buf: &'a mut BytesMut,
+    rsp_buf: &'a mut BytesMut,
     max_request_body_bytes: usize,
-) -> io::Result<Option<H1Session<'buf, 'stream, S>>>
+) -> io::Result<Option<H1Session<'a>>>
 where
     S: Read + Write,
 {
@@ -1164,21 +1184,26 @@ where
     let mut req = httparse::Request::new(&mut raw_headers);
     let status = match req.parse(req_buf.chunk()) {
         Ok(s) => s,
-        Err(e) => {
-            return Err(io::Error::other(format!(
-                "failed to parse http request: {e:?}"
-            )));
+        Err(httparse::Error::TooManyHeaders) => {
+            return Err(Rejected::error(H1_431_RESPONSE, "too many request headers"));
         }
+        Err(e) => return Err(bad_request(format!("failed to parse http request: {e}"))),
     };
 
     let count = match status {
+        httparse::Status::Complete(num) if num > MAX_REQUEST_HEADER_LEN => {
+            return Err(Rejected::error(
+                H1_431_RESPONSE,
+                "request header exceeds maximum size",
+            ));
+        }
         httparse::Status::Complete(num) => num,
         httparse::Status::Partial => {
             // Headers not yet complete: bound how much we will buffer waiting for the
             // terminating CRLFCRLF, so a slowloris cannot grow req_buf without limit.
             if req_buf.chunk().len() > MAX_REQUEST_HEADER_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(Rejected::error(
+                    H1_431_RESPONSE,
                     "request header exceeds maximum size",
                 ));
             }
@@ -1215,20 +1240,13 @@ where
     }
     let mut headers = Vec::with_capacity(req.headers.len());
     for h in req.headers.iter() {
-        let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid header name: {e}"),
-            )
-        })?;
-        let value = HeaderValue::from_bytes(h.value).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid header value: {e}"),
-            )
-        })?;
+        let name = HeaderName::from_bytes(h.name.as_bytes())
+            .map_err(|e| bad_request(format!("invalid header name: {e}")))?;
+        let value = HeaderValue::from_bytes(h.value)
+            .map_err(|e| bad_request(format!("invalid header value: {e}")))?;
         headers.push((name, value));
     }
+    check_host(&headers, version)?;
     req_buf.advance(count);
 
     // reserve rsp_buf
@@ -1257,7 +1275,36 @@ where
             framing: Framing::default(),
         },
         rsp_start,
+        req_body_taken: false,
     }))
+}
+
+/// RFC 9112 §3.2: an HTTP/1.1 request needs exactly one Host header, and any
+/// request a valid one. It may be empty when the target has no authority.
+fn check_host(headers: &[(HeaderName, HeaderValue)], version: Option<u8>) -> io::Result<()> {
+    let mut hosts = headers
+        .iter()
+        .filter(|(name, _)| name == http::header::HOST)
+        .map(|(_, value)| value);
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(bad_request("more than one Host header"));
+    }
+    match host {
+        None if version == Some(1) => Err(bad_request("HTTP/1.1 request without Host")),
+        Some(value) => {
+            let valid = value.to_str().is_ok_and(|host| {
+                host.trim().is_empty()
+                    || crate::network::http::server::parse_authority(host).is_some()
+            });
+            if valid {
+                Ok(())
+            } else {
+                Err(bad_request("invalid Host header"))
+            }
+        }
+        None => Ok(()),
+    }
 }
 
 /// Reject any request that carries a `Transfer-Encoding` header.
@@ -1272,8 +1319,9 @@ fn reject_transfer_encoding(headers: &[httparse::Header<'_>]) -> io::Result<()> 
         .iter()
         .any(|h| h.name.eq_ignore_ascii_case("Transfer-Encoding"))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        // RFC 9112 §6.1: a transfer coding the server does not implement gets a 501.
+        return Err(Rejected::error(
+            H1_501_RESPONSE,
             "Transfer-Encoding is not supported on requests",
         ));
     }
@@ -1290,22 +1338,16 @@ fn parse_content_length(headers: &[httparse::Header<'_>]) -> io::Result<usize> {
         // `+5`, and `str::trim` Unicode spaces, which a proxy may frame differently.
         let value = h.value.trim_ascii();
         if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Content-Length",
-            ));
+            return Err(bad_request("invalid Content-Length"));
         }
         let len = std::str::from_utf8(value)
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length"))?;
+            .ok_or_else(|| bad_request("invalid Content-Length"))?;
         if let Some(prev) = parsed
             && prev != len
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "conflicting Content-Length headers",
-            ));
+            return Err(bad_request("conflicting Content-Length headers"));
         }
         parsed = Some(len);
     }

@@ -41,14 +41,16 @@ impl FDB {
 
     /// Open a database handle whose transactions use `options`.
     pub fn with_options(cluster_file_path: &str, options: &FDBOptions) -> std::io::Result<Self> {
+        crate::database::fdb::network::ensure_network_running()?;
         let mut db: *mut foundationdb_sys::FDBDatabase = std::ptr::null_mut();
         let c_path = std::ffi::CString::new(cluster_file_path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let res = unsafe { foundationdb_sys::fdb_create_database(c_path.as_ptr(), &mut db) };
         if res != 0 {
-            return Err(std::io::Error::other(format!(
-                "Failed to setup FoundationDB network: {res}"
-            )));
+            return Err(crate::database::fdb::trans::fdb_err_context(
+                res,
+                &format!("failed to create FoundationDB database from {cluster_file_path:?}"),
+            ));
         }
         // Owned from here on, so an option error destroys the handle.
         let fdb = Self { db };
@@ -92,7 +94,7 @@ impl FDB {
                 self.db,
                 option,
                 bytes.as_ptr(),
-                bytes.len() as i32,
+                8, // size_of::<i64>()
             )
         };
         if rc != 0 {

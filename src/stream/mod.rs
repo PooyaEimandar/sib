@@ -10,11 +10,7 @@ pub enum Protocol {
     SRT,
 }
 
-#[cfg(any(
-    feature = "stm-udp-receiver",
-    feature = "stm-udp-sender",
-    feature = "stm-webrtc-sender"
-))]
+#[cfg(feature = "stm-webrtc-sender")]
 pub(crate) fn is_gst_launch_safe(s: &str) -> bool {
     !s.is_empty()
         && !s
@@ -67,7 +63,7 @@ pub(crate) fn gst_error_to_io(err: &gstreamer::message::Error) -> std::io::Error
     ))
 }
 
-#[cfg(any(feature = "stm-udp-receiver", feature = "stm-udp-sender"))]
+#[cfg(feature = "stm-udp-sender")]
 pub(crate) fn set_pipeline_state(
     pipeline: &gstreamer::Pipeline,
     state: gstreamer::State,

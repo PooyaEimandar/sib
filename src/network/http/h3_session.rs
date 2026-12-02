@@ -1,20 +1,36 @@
-use crate::network::http::session::Session;
+use super::h3_server::within;
+use crate::network::http::session::{H3Streaming, Session};
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use h3_quinn::BidiStream;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
 use std::{net::IpAddr, str::FromStr, time::Duration};
 
+/// One request stream on the HTTP/3 server (`start_h3_tls`).
 pub struct H3Session {
     peer_addr: IpAddr,
     req: http::Request<()>,
     req_body_max_bytes: usize,
+    // the body received so far; kept when a read times out, so a retry resumes
+    req_body: bytes::BytesMut,
     req_body_done: bool,
     stream: RequestStream<BidiStream<Bytes>, Bytes>,
     res_status: StatusCode,
     resp_headers: HeaderMap,
     resp_body: Bytes,
+    response_started: bool,
+    // the stream has ended, or has been reset
     finished: bool,
+    // longest wait for the peer's flow control on each send
+    send_timeout: Option<Duration>,
+}
+
+/// One step of reading the request body.
+enum BodyStep {
+    Chunk(Bytes),
+    End,
+    Failed(std::io::Error),
+    TimedOut,
 }
 
 impl Drop for H3Session {
@@ -37,12 +53,15 @@ impl H3Session {
             peer_addr,
             req,
             req_body_max_bytes: crate::network::http::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
+            req_body: bytes::BytesMut::new(),
             req_body_done: false,
             stream,
             res_status: StatusCode::OK,
             resp_headers: HeaderMap::new(),
             resp_body: Bytes::new(),
+            response_started: false,
             finished: false,
+            send_timeout: None,
         }
     }
 
@@ -50,6 +69,93 @@ impl H3Session {
     pub fn with_max_request_body_bytes(mut self, max: usize) -> Self {
         self.req_body_max_bytes = max;
         self
+    }
+
+    /// Bound each send (head, data, finish) that waits for the peer's flow
+    /// control (`None`: no bound). On expiry the stream is reset.
+    pub(crate) fn with_send_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.send_timeout = timeout;
+        self
+    }
+
+    /// Run `service` on this stream. A declared body over the limit gets a 413
+    /// without calling the service, as does a handler that fails with
+    /// [`RequestBodyTooLarge`] before it starts its response, as over HTTP/2.
+    ///
+    /// [`RequestBodyTooLarge`]: crate::network::http::session::RequestBodyTooLarge
+    pub(crate) async fn serve<T: crate::network::http::session::HAsyncService<Self>>(
+        mut self,
+        service: &T,
+    ) {
+        use crate::network::http::session::RequestBodyTooLarge;
+
+        if self
+            .declared_body_len()
+            .is_some_and(|len| len > self.req_body_max_bytes)
+        {
+            self.send_payload_too_large().await;
+            return;
+        }
+        if let Err(e) = service.call(&mut self).await {
+            if RequestBodyTooLarge::is(&e) && !self.response_started {
+                self.send_payload_too_large().await;
+            } else {
+                tracing::error!("h3 service error: {e}");
+            }
+        }
+    }
+
+    fn declared_body_len(&self) -> Option<usize> {
+        self.req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Answer 413, end the stream and ask the peer to stop uploading.
+    async fn send_payload_too_large(&mut self) {
+        self.stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        let mut rsp = http::Response::new(());
+        *rsp.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        rsp.headers_mut()
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        self.response_started = true;
+        let sent = within(self.send_timeout, self.stream.send_response(rsp)).await;
+        let sent = match self.sent(sent) {
+            Ok(()) => {
+                let finish = within(self.send_timeout, self.stream.finish()).await;
+                self.sent(finish)
+            }
+            Err(e) => Err(e),
+        };
+        match sent {
+            Ok(()) => self.finished = true,
+            Err(e) => tracing::debug!("h3 413 not sent: {e}"),
+        }
+    }
+
+    /// The outcome of one send on the response stream, run through
+    /// `within(self.send_timeout, ..)`. A peer that never grants flow-control
+    /// credit (while still answering keep-alives) would otherwise hold the
+    /// request, and its connection's session slot, forever; on expiry
+    /// (`None`) the stream is reset.
+    fn sent<T>(&mut self, sent: Option<Result<T, h3::error::StreamError>>) -> std::io::Result<T> {
+        match sent {
+            Some(sent) => sent.map_err(|e| std::io::Error::other(e.to_string())),
+            None => {
+                self.stream
+                    .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                self.finished = true;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "h3 peer kept its flow-control window shut",
+                ))
+            }
+        }
     }
 }
 
@@ -119,108 +225,70 @@ impl Session for H3Session {
     }
 
     #[inline]
-    fn req_body(&mut self, _timeout: std::time::Duration) -> std::io::Result<&[u8]> {
-        Err(std::io::Error::other(
-            "req_body_h1 is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
     async fn req_body_async(&mut self, timeout: Duration) -> Option<std::io::Result<Bytes>> {
-        use futures_lite::future::race;
+        use crate::network::http::session::RequestBodyTooLarge;
         use std::time::Instant;
 
         // The whole body is returned at once; a later call reports it drained.
-        if std::mem::replace(&mut self.req_body_done, true) {
+        // A timeout is not the end: the bytes so far are kept for a retry.
+        if self.req_body_done {
             return None;
         }
 
-        let deadline = Instant::now() + timeout;
-        // Size from the declared length, not the limit: most bodies are small.
-        let declared = self
-            .req
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        if declared.is_some_and(|len| len > self.req_body_max_bytes) {
-            let _ = self
-                .stream
+        // A timeout too large to add to the clock means no deadline.
+        let deadline = Instant::now().checked_add(timeout);
+        let limit = self.req_body_max_bytes;
+        let declared = self.declared_body_len();
+        if declared.is_some_and(|len| len > limit) {
+            self.req_body_done = true;
+            self.stream
                 .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-            return Some(Err(crate::network::http::session::RequestBodyTooLarge {
-                limit: self.req_body_max_bytes,
-            }
-            .into_io()));
+            return Some(Err(RequestBodyTooLarge { limit }.into_io()));
         }
-        let mut out = bytes::BytesMut::with_capacity(
-            declared
-                .unwrap_or(0)
-                .min(self.req_body_max_bytes)
-                .min(64 * 1024),
-        );
+        if self.req_body.capacity() == 0 {
+            // Size from the declared length, not the limit: most bodies are small.
+            self.req_body
+                .reserve(declared.unwrap_or(0).min(limit).min(64 * 1024));
+        }
 
         loop {
-            let remain = deadline.saturating_duration_since(Instant::now());
-            if remain.is_zero() {
-                return Some(Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "body timeout",
-                )));
-            }
-
-            // Read future
-            let read_fut = async {
-                match self.stream.recv_data().await {
-                    Ok(Some(mut buf)) => {
-                        let bytes = buf.copy_to_bytes(buf.remaining());
-                        Some(Ok(bytes))
+            let remain =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let step = if remain.is_some_and(|remain| remain.is_zero()) {
+                BodyStep::TimedOut
+            } else {
+                // Cancel safe: data is taken off the stream only when ready.
+                let read = async {
+                    match self.stream.recv_data().await {
+                        Ok(Some(mut buf)) => BodyStep::Chunk(buf.copy_to_bytes(buf.remaining())),
+                        Ok(None) => BodyStep::End,
+                        Err(e) => BodyStep::Failed(std::io::Error::other(e.to_string())),
                     }
-                    Ok(None) => None, // EOS
-                    Err(e) => Some(Err(std::io::Error::other(e.to_string()))),
-                }
+                };
+                within(remain, read).await.unwrap_or(BodyStep::TimedOut)
             };
-
-            // Timeout future
-            cfg_if::cfg_if! {
-                if #[cfg(all(target_os = "linux", feature = "rt-glommio"))] {
-                    let timeout_fut = async {
-                        glommio::timer::Timer::new(remain).await;
-                        Some(Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "req_body_h3 timed out",
-                        )))
-                    };
-                } else if #[cfg(feature = "rt-tokio")] {
-                    let timeout_fut = async {
-                        tokio::time::sleep(remain).await;
-                        Some(Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "req_body_h3 timed out",
-                        )))
-                    };
-                } else {
-                    compile_error!("Enable either `rt-glommio` (Linux) or `rt-tokio` to use req_body_async.");
-                }
-            }
-
-            // read with timeout
-            match race(read_fut, timeout_fut).await {
-                Some(Ok(chunk)) => {
-                    // Enforce max body size
-                    if out.len() + chunk.len() > self.req_body_max_bytes {
+            match step {
+                BodyStep::Chunk(chunk) => {
+                    if self.req_body.len() + chunk.len() > limit {
                         // Stop the peer from sending more
-                        let _ = self
-                            .stream
+                        self.req_body_done = true;
+                        self.stream
                             .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                        return Some(Err(crate::network::http::session::RequestBodyTooLarge {
-                            limit: self.req_body_max_bytes,
-                        }
-                        .into_io()));
+                        return Some(Err(RequestBodyTooLarge { limit }.into_io()));
                     }
-                    out.extend_from_slice(&chunk);
+                    self.req_body.extend_from_slice(&chunk);
                 }
-                Some(Err(e)) => return Some(Err(e)), // read error OR timeout
-                None => break,                       // EOS
+                BodyStep::End => break,
+                BodyStep::Failed(e) => {
+                    self.req_body_done = true;
+                    return Some(Err(e));
+                }
+                BodyStep::TimedOut => {
+                    return Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "req_body_h3 timed out",
+                    )));
+                }
             }
 
             // Cooperative yield per RT
@@ -233,87 +301,8 @@ impl Session for H3Session {
             }
         }
 
-        Some(Ok(out.freeze()))
-    }
-
-    fn start_h1_streaming(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h1_streaming is not supported in H3Session",
-        ))
-    }
-
-    async fn start_h1_streaming_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h1_streaming_async is not supported in H3Session",
-        ))
-    }
-
-    /// Start an HTTP/2 streaming response: send headers now, return a `H2Stream`
-    /// so the caller later can push data frames and decide when to end the stream.
-    #[cfg(feature = "net-h2-server")]
-    #[inline]
-    fn start_h2_streaming(&mut self) -> std::io::Result<super::h2_session::H2Stream> {
-        Err(std::io::Error::other(
-            "start_h2_streaming is not supported in H3Session",
-        ))
-    }
-
-    #[inline]
-    async fn start_h3_streaming(&mut self) -> std::io::Result<()> {
-        // Build response head from current status + accumulated headers
-        let mut res = http::Response::builder().status(self.res_status);
-        for (k, v) in self.resp_headers.iter() {
-            res = res.header(k, v);
-        }
-
-        // Send only headers (no body, no FIN)
-        self.stream
-            .send_response(res.body(()).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid H3 response: {e}"),
-                )
-            })?)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))
-    }
-
-    #[inline]
-    fn send_h1_data(&mut self, _chunk: &[u8], _end_stream: bool) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h1_data is not supported in H3Session",
-        ))
-    }
-
-    #[inline]
-    async fn send_h1_data_async(&mut self, _data: &[u8], _last: bool) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h1_data_async is not supported in H3Session",
-        ))
-    }
-
-    #[inline]
-    async fn send_h3_data(&mut self, chunk: bytes::Bytes, end_stream: bool) -> std::io::Result<()> {
-        self.stream
-            .send_data(chunk)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        if end_stream {
-            self.stream
-                .finish()
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            self.finished = true;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn write_all_eom(&mut self, _status: &[u8]) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "write_all_eom is not supported in H3Session",
-        ))
+        self.req_body_done = true;
+        Some(Ok(std::mem::take(&mut self.req_body).freeze()))
     }
 
     #[inline]
@@ -369,12 +358,6 @@ impl Session for H3Session {
         self
     }
 
-    // end of message: send the response (headers + body)
-    #[inline]
-    fn eom(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other("eom is not supported in H3Session"))
-    }
-
     #[inline]
     async fn eom_async(&mut self) -> std::io::Result<()> {
         // Build and send head
@@ -382,110 +365,63 @@ impl Session for H3Session {
         for (k, v) in self.resp_headers.iter() {
             res = res.header(k, v);
         }
-        self.stream
-            .send_response(res.body(()).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid H3 response: {e}"),
-                )
-            })?)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let res = res.body(()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid H3 response: {e}"),
+            )
+        })?;
+        self.response_started = true;
+        let sent = within(self.send_timeout, self.stream.send_response(res)).await;
+        self.sent(sent)?;
 
         // Send body
         let body = std::mem::take(&mut self.resp_body);
         if !body.is_empty() {
-            self.stream
-                .send_data(body)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let sent = within(self.send_timeout, self.stream.send_data(body)).await;
+            self.sent(sent)?;
         }
 
         // Finish H3 stream
-        self.stream
-            .finish()
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let sent = within(self.send_timeout, self.stream.finish()).await;
+        self.sent(sent)?;
         self.finished = true;
         Ok(())
     }
+}
 
-    #[cfg(feature = "net-ws-server")]
+#[async_trait::async_trait(?Send)]
+impl H3Streaming for H3Session {
     #[inline]
-    fn is_ws(&self) -> bool {
-        false
+    async fn start_h3_streaming(&mut self) -> std::io::Result<()> {
+        // Build response head from current status + accumulated headers
+        let mut res = http::Response::builder().status(self.res_status);
+        for (k, v) in self.resp_headers.iter() {
+            res = res.header(k, v);
+        }
+        let res = res.body(()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid H3 response: {e}"),
+            )
+        })?;
+
+        // Send only headers (no body, no FIN)
+        self.response_started = true;
+        let sent = within(self.send_timeout, self.stream.send_response(res)).await;
+        self.sent(sent)
     }
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
     #[inline]
-    fn ws_accept(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_accept is not supported in H3Session",
-        ))
-    }
+    async fn send_h3_data(&mut self, chunk: bytes::Bytes, end_stream: bool) -> std::io::Result<()> {
+        let sent = within(self.send_timeout, self.stream.send_data(chunk)).await;
+        self.sent(sent)?;
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_accept_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_accept_async is not supported in H3Session",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_read(
-        &mut self,
-    ) -> std::io::Result<(crate::network::http::ws::OpCode, bytes::Bytes, bool)> {
-        Err(std::io::Error::other(
-            "ws_read is not supported in H3Session",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_read_async(
-        &mut self,
-    ) -> std::io::Result<(crate::network::http::ws::OpCode, Bytes, bool)> {
-        Err(std::io::Error::other(
-            "ws_read_async is not supported in H3Session",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_write(
-        &mut self,
-        _op: crate::network::http::ws::OpCode,
-        _payload: &bytes::Bytes,
-        _fin: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_write is not supported in H3Session",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_write_async(
-        &mut self,
-        _op: crate::network::http::ws::OpCode,
-        _payload: Bytes,
-        _fin: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_write_async is not supported in H3Session",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    fn ws_close(&mut self, _reason: Option<&bytes::Bytes>) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_close is not supported in H3Session",
-        ))
-    }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h2-server"))]
-    async fn ws_close_async(&mut self, _reason: Option<Bytes>) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_close_async is not supported in H3Session",
-        ))
+        if end_stream {
+            let sent = within(self.send_timeout, self.stream.finish()).await;
+            self.sent(sent)?;
+            self.finished = true;
+        }
+        Ok(())
     }
 }

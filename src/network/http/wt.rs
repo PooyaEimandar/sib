@@ -114,11 +114,37 @@ pub struct WtReadStream {
 }
 
 impl WtReadStream {
-    /// Read data from the stream.
+    /// Read data from the stream into `buf[..n]` and return `n`; `Ok(0)` only
+    /// at the end of the stream.
+    ///
+    /// An empty `buf` (such as `BytesMut::with_capacity(n)`) grows by the bytes
+    /// read, up to its capacity, or up to 8 KiB when it has none. A non-empty
+    /// `buf` is overwritten from the start and keeps its length. Cancel safe:
+    /// no data is lost if the future is dropped before it completes.
     pub async fn read(&mut self, buf: &mut bytes::BytesMut) -> std::io::Result<usize> {
-        match self.recv.read(buf).await {
+        const DEFAULT_READ: usize = 8 * 1024;
+        let read = if buf.is_empty() {
+            let max = match buf.capacity() {
+                0 => DEFAULT_READ,
+                capacity => capacity,
+            };
+            self.recv
+                .quic_stream_mut()
+                .read_chunk(max, true)
+                .await
+                .map(|chunk| {
+                    chunk.map(|chunk| {
+                        buf.extend_from_slice(&chunk.bytes);
+                        chunk.bytes.len()
+                    })
+                })
+                .map_err(|e| e.to_string())
+        } else {
+            self.recv.read(buf).await.map_err(|e| e.to_string())
+        };
+        match read {
             Ok(Some(n)) => Ok(n),
-            Ok(None) => Ok(0), // EOF reached, return 0 bytes read
+            Ok(None) => Ok(0), // end of stream
             Err(e) => Err(std::io::Error::other(format!("wt recv read: {e}"))),
         }
     }

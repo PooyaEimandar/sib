@@ -1,5 +1,6 @@
 use super::*;
 use crate::database::fdb::pool::FDBPool;
+use crate::database::fdb::test_shared::unique_name;
 use std::{num::NonZeroU64, time::Duration};
 
 #[allow(unused_variables)]
@@ -90,6 +91,183 @@ fn ttl_key_parser_rejects_wrong_bucket_and_malformed_lengths() {
     assert!(data_key_from_ttl_key(ns, bucket, &malformed).is_none());
 }
 
+/// Namespace "a" with key "x/data/k" must not alias namespace "a/data/x"
+/// with key "k", and no namespace's keys may fall inside another's prefix.
+#[test]
+fn namespaces_cannot_alias_each_other() {
+    assert_ne!(k_data_for(b"a", b"x/data/k"), k_data_for(b"a/data/x", b"k"));
+    let (a_start, a_end) = pfx_bucket_for(b"a", 0).unwrap();
+    for other in [&b"a/data/x"[..], b"a/ttl/", b"ab", b""] {
+        for key in [
+            k_data_for(other, b"k"),
+            k_ttl_for(other, 0, b"k"),
+            k_gc_checkpoint_for(other),
+        ] {
+            assert!(!key.starts_with(&ns_key(b"a", b"", 0)), "{key:?}");
+            assert!(key < a_start || key >= a_end, "{key:?}");
+        }
+    }
+    // The documented layout: /cache/{ns_len_be(4)}{ns}/data/{key}.
+    assert_eq!(
+        k_data_for(b"ns", b"k"),
+        b"/cache/\0\0\0\x02ns/data/k".to_vec()
+    );
+}
+
+/// The old layout's ranges of a namespace never reach a key of the current
+/// layout, except for a namespace that starts with two NUL bytes, which
+/// `clear_legacy_layout` refuses.
+#[test]
+fn legacy_ranges_overlap_the_current_layout_only_for_refused_namespaces() {
+    // Two NULs then a length and a name spell another namespace's current keys.
+    let spoof = b"\0\0\0\x05hello";
+    assert!(k_data_for(b"hello", b"k").starts_with(&legacy_key(spoof, DATA_SEG)));
+    assert_eq!(
+        check_legacy_ns(spoof).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    // Any other namespace: its old prefix has a non-zero byte where every
+    // current key has the zero high bytes of its namespace length.
+    for ns in [&b""[..], b"a", b"\0", b"\0a", b"a\0\0", b"ns", b"\xff\xff"] {
+        assert!(check_legacy_ns(ns).is_ok(), "{ns:?}");
+        let old = legacy_key(ns, DATA_SEG);
+        let current = ns_key(b"hello", b"", 0);
+        let width = old.len().min(current.len());
+        assert_ne!(old[..width], current[..width], "{ns:?}");
+        // The two high length bytes of any real namespace are zero.
+        assert!(old[ROOT_PFX.len()..ROOT_PFX.len() + 2] != [0, 0], "{ns:?}");
+    }
+}
+
+/// Seed rows of the old layout for `ns`, without the length prefix.
+fn seed_legacy_rows(pool: &FDBPool, ns: &[u8]) -> Vec<Vec<u8>> {
+    use crate::database::fdb::trans::FDBTransaction;
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    let mut data = legacy_key(ns, DATA_SEG);
+    data.extend_from_slice(b"k");
+    let mut ttl = legacy_key(ns, TTL_SEG);
+    ttl.extend_from_slice(&1_000u64.to_be_bytes());
+    ttl.extend_from_slice(&1u32.to_be_bytes());
+    ttl.extend_from_slice(b"k");
+    let gc = legacy_key(ns, GC_LAST);
+    for key in [&data, &ttl, &gc] {
+        trx.set(key, b"old").unwrap();
+    }
+    trx.commit_blocking().unwrap();
+    vec![data, ttl, gc]
+}
+
+fn present(pool: &FDBPool, keys: &[Vec<u8>]) -> Vec<bool> {
+    use crate::database::fdb::trans::FDBTransaction;
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    trx.get_many_blocking(keys, true)
+        .unwrap()
+        .iter()
+        .map(Option::is_some)
+        .collect()
+}
+
+/// Seed old rows of `ns` and of another namespace, and a current row of `ns`;
+/// returns (old rows of `ns`, rows that must survive).
+fn seed_legacy_fixture(pool: &FDBPool, ns: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    use crate::database::fdb::trans::FDBTransaction;
+    let old = seed_legacy_rows(pool, ns.as_bytes());
+    let mut keep = seed_legacy_rows(pool, format!("{ns}-other").as_bytes());
+    let current = k_data_for(ns.as_bytes(), b"k");
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    trx.set(&current, b"current")
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+    keep.push(current);
+    (old, keep)
+}
+
+#[test]
+fn clearing_the_legacy_layout_keeps_current_rows_and_other_namespaces() {
+    use crate::database::fdb::trans::FDBTransaction;
+    let pool = start_network_and_pool().expect("test database");
+    let ns = unique_name("legacy");
+    let (old, keep) = seed_legacy_fixture(&pool, &ns);
+    assert!(present(&pool, &old).iter().all(|&p| p));
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    stage_clear_legacy(&trx, ns.as_bytes()).unwrap();
+    trx.commit_blocking().unwrap();
+    assert!(present(&pool, &old).iter().all(|&p| !p), "old rows remain");
+    assert!(
+        present(&pool, &keep).iter().all(|&p| p),
+        "other rows cleared"
+    );
+}
+
+#[cfg(feature = "rt-tokio")]
+#[tokio::test]
+async fn clear_legacy_layout_deletes_old_rows() {
+    let pool = start_network_and_pool().expect("test database");
+    let ns = unique_name("legacy-async");
+    let (old, keep) = seed_legacy_fixture(&pool, &ns);
+    let cache = BucketTtlCache::new(pool.clone(), &ns);
+    cache.clear_legacy_layout().await.unwrap();
+    // Repeating it is harmless.
+    cache.clear_legacy_layout().await.unwrap();
+    assert!(present(&pool, &old).iter().all(|&p| !p), "old rows remain");
+    assert!(
+        present(&pool, &keep).iter().all(|&p| p),
+        "other rows cleared"
+    );
+    let refused = BucketTtlCache::new(pool, b"\0\0\0\x01x");
+    assert_eq!(
+        refused.clear_legacy_layout().await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+#[cfg(feature = "rt-may")]
+#[test]
+fn clear_legacy_layout_deletes_old_rows() {
+    let pool = start_network_and_pool().expect("test database");
+    let ns = unique_name("legacy-blocking");
+    let (old, keep) = seed_legacy_fixture(&pool, &ns);
+    let cache = BucketTtlCache::new(pool.clone(), &ns);
+    cache.clear_legacy_layout().unwrap();
+    cache.clear_legacy_layout().unwrap();
+    assert!(present(&pool, &old).iter().all(|&p| !p), "old rows remain");
+    assert!(
+        present(&pool, &keep).iter().all(|&p| p),
+        "other rows cleared"
+    );
+    let refused = BucketTtlCache::new(pool, b"\0\0\0\x01x");
+    assert_eq!(
+        refused.clear_legacy_layout().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn zero_bucket_size_is_an_error_not_a_panic() {
+    let error = bucket_of(1_000, 0).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(ttl_bucket(1_000, None, 0).is_err());
+    assert_eq!(bucket_of(1_999, 1_000).unwrap(), 1_000);
+}
+
+#[test]
+fn ttl_bucket_never_falls_at_or_below_the_checkpoint() {
+    // No checkpoint: the expiry's own bucket.
+    assert_eq!(ttl_bucket(5_500, None, 1_000).unwrap(), 5_000);
+    // Checkpoint behind the expiry: unchanged.
+    let cp = Some(2_000u64.to_be_bytes().to_vec());
+    assert_eq!(ttl_bucket(5_500, cp, 1_000).unwrap(), 5_000);
+    // A lagging writer whose expiry falls in an already collected bucket.
+    let cp = Some(9_000u64.to_be_bytes().to_vec());
+    assert_eq!(ttl_bucket(5_500, cp.clone(), 1_000).unwrap(), 10_000);
+    assert_eq!(ttl_bucket(9_000, cp, 1_000).unwrap(), 10_000);
+}
+
 #[cfg(feature = "rt-tokio")]
 #[tokio::test]
 async fn cache_set_get_lazy_expire_and_gc() {
@@ -99,21 +277,23 @@ async fn cache_set_get_lazy_expire_and_gc() {
         }
         return;
     };
-    let cache = BucketTtlCache::new(pool.clone(), "test_cache");
+    let ns = unique_name("test_cache");
+    let cache = BucketTtlCache::new(pool.clone(), &ns);
     let mut cache = cache.clone();
     cache.bucket_ms = 200;
     cache.lazy_expiration_ms = 400;
     cache.gc_batch = 512;
 
+    // Long enough that the first read lands before expiry on a loaded host.
     cache
-        .set(b"k1", b"v1", Duration::from_millis(150))
+        .set(b"k1", b"v1", Duration::from_millis(500))
         .await
         .expect("set");
 
     let v = cache.get(b"k1").await.expect("get");
     assert_eq!(v.as_deref(), Some(&b"v1"[..]));
 
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let v = cache.get(b"k1").await.expect("get after expire");
     assert!(v.is_none(), "lazy TTL should miss after expiry");
 
@@ -149,7 +329,7 @@ async fn gc_loop_survives_a_busy_pool_and_drains_a_backlog() {
         }
         return;
     };
-    let ns = format!("test_gc_loop_{}", now_ms());
+    let ns = unique_name("test_gc_loop");
     let mut cache = BucketTtlCache::new(pool.clone(), ns.as_bytes());
     cache.bucket_ms = 50;
     cache.lazy_expiration_ms = 0;
@@ -208,7 +388,7 @@ async fn cache_delete_removes_row() {
         }
         return;
     };
-    let cache = BucketTtlCache::new(pool.clone(), "test_delete");
+    let cache = BucketTtlCache::new(pool.clone(), unique_name("test_delete"));
 
     cache
         .set(b"delkey", b"val", Duration::from_secs(5))
@@ -229,20 +409,22 @@ fn cache_set_get_lazy_expire_and_gc() {
         }
         return;
     };
-    let cache = BucketTtlCache::new(pool.clone(), "test_cache");
+    let ns = unique_name("test_cache");
+    let cache = BucketTtlCache::new(pool.clone(), &ns);
     let mut cache = cache.clone();
     cache.bucket_ms = 200;
     cache.lazy_expiration_ms = 400;
     cache.gc_batch = 512;
 
+    // Long enough that the first read lands before expiry on a loaded host.
     cache
-        .set(b"k1", b"v1", Duration::from_millis(150))
+        .set(b"k1", b"v1", Duration::from_millis(500))
         .expect("set");
 
     let v = cache.get(b"k1").expect("get");
     assert_eq!(v.as_deref(), Some(&b"v1"[..]));
 
-    may::coroutine::sleep(Duration::from_millis(260));
+    may::coroutine::sleep(Duration::from_millis(600));
     let v = cache.get(b"k1").expect("get after expire");
     assert!(v.is_none());
 
@@ -275,7 +457,7 @@ fn cache_delete_removes_row() {
         }
         return;
     };
-    let cache = BucketTtlCache::new(pool.clone(), "test_delete");
+    let cache = BucketTtlCache::new(pool.clone(), unique_name("test_delete"));
 
     cache
         .set(b"delkey", b"val", Duration::from_secs(5))
@@ -286,7 +468,12 @@ fn cache_delete_removes_row() {
     assert!(cache.get(b"delkey").expect("get after delete").is_none());
 }
 
-#[cfg(feature = "rt-tokio")]
+// With glommio also enabled, cache futures can hold a glommio timer and are
+// not `Send`, so they cannot go through `tokio::spawn`.
+#[cfg(all(
+    feature = "rt-tokio",
+    not(all(feature = "rt-glommio", target_os = "linux"))
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cache_concurrent_async_ops() {
     const CONCURRENCY: u32 = 32;
@@ -296,7 +483,7 @@ async fn cache_concurrent_async_ops() {
         }
         return;
     };
-    let cache = BucketTtlCache::new(pool, "test_concurrent");
+    let cache = BucketTtlCache::new(pool, unique_name("test_concurrent"));
 
     let mut writers = Vec::new();
     for i in 0..CONCURRENCY {
@@ -345,7 +532,7 @@ async fn cache_async_op_is_cancel_safe() {
         }
         return;
     };
-    let cache = BucketTtlCache::new(pool, "test_cancel");
+    let cache = BucketTtlCache::new(pool, unique_name("test_cancel"));
     cache
         .set(b"cx", b"cy", Duration::from_secs(30))
         .await
@@ -364,7 +551,7 @@ async fn cache_async_op_is_cancel_safe() {
     cache.delete(b"cx").await.expect("cleanup");
 }
 
-#[cfg(feature = "rt-glommio")]
+#[cfg(all(feature = "rt-glommio", target_os = "linux"))]
 #[test]
 fn cache_async_roundtrip_glommio() {
     let Some(pool) = start_network_and_pool() else {
@@ -374,7 +561,7 @@ fn cache_async_roundtrip_glommio() {
         return;
     };
     glommio::LocalExecutor::default().run(async move {
-        let cache = BucketTtlCache::new(pool, "test_glommio");
+        let cache = BucketTtlCache::new(pool, unique_name("test_glommio"));
         cache
             .set(b"gk", b"gv", Duration::from_secs(30))
             .await
@@ -386,7 +573,7 @@ fn cache_async_roundtrip_glommio() {
     });
 }
 
-#[cfg(feature = "rt-glommio")]
+#[cfg(all(feature = "rt-glommio", target_os = "linux"))]
 #[test]
 fn cache_gc_glommio() {
     let Some(pool) = start_network_and_pool() else {
@@ -396,7 +583,7 @@ fn cache_gc_glommio() {
         return;
     };
     glommio::LocalExecutor::default().run(async move {
-        let mut cache = BucketTtlCache::new(pool, "test_glommio_gc");
+        let mut cache = BucketTtlCache::new(pool, unique_name("test_glommio_gc"));
         cache.bucket_ms = 200;
         cache.lazy_expiration_ms = 400;
         cache.gc_batch = 512;
@@ -423,24 +610,30 @@ fn cache_gc_glommio() {
     });
 }
 
+// Only the tokio and may variants of the GC tests run.
+#[cfg(any(feature = "rt-tokio", feature = "rt-may"))]
 fn seed_old_gc_record(pool: &FDBPool, ns: &[u8]) -> Vec<u8> {
     use crate::database::fdb::trans::FDBTransaction;
     let loan = pool.try_loan().unwrap();
     let trx = FDBTransaction::new(&loan).unwrap();
     // Well before the first GC run, with no checkpoint and no lazy get cleanup.
     let expiry = now_ms() - 600_000;
-    let bucket = bucket_of(expiry, 1000);
+    let bucket = bucket_of(expiry, 1000).unwrap();
     let data = k_data_for(ns, b"old");
     let mut value = expiry.to_be_bytes().to_vec();
     value.extend_from_slice(b"expired");
-    trx.clear(&k_gc_checkpoint_for(ns));
+    trx.clear(&k_gc_checkpoint_for(ns)).unwrap();
     trx.set(&data, &value)
+        .unwrap()
         .set(&k_ttl_for(ns, bucket, b"old"), b"")
+        .unwrap()
         .commit_blocking()
         .unwrap();
     data
 }
 
+// Only the tokio and may variants of the GC tests run.
+#[cfg(any(feature = "rt-tokio", feature = "rt-may"))]
 fn assert_gc_deleted_data(pool: &FDBPool, data: &[u8]) {
     use crate::database::fdb::trans::FDBTransaction;
     let loan = pool.try_loan().unwrap();
@@ -456,9 +649,9 @@ fn assert_gc_deleted_data(pool: &FDBPool, data: &[u8]) {
 #[tokio::test]
 async fn initial_gc_collects_oldest_stored_bucket() {
     let pool = start_network_and_pool().expect("test database");
-    let ns = b"initial-gc-async";
-    let data = seed_old_gc_record(&pool, ns);
-    let mut cache = BucketTtlCache::new(pool.clone(), ns);
+    let ns = unique_name("initial-gc-async");
+    let data = seed_old_gc_record(&pool, ns.as_bytes());
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
     cache.bucket_ms = 1000;
     assert!(cache.gc_once().await.unwrap());
     assert_gc_deleted_data(&pool, &data);
@@ -468,14 +661,16 @@ async fn initial_gc_collects_oldest_stored_bucket() {
 #[test]
 fn initial_gc_collects_oldest_stored_bucket() {
     let pool = start_network_and_pool().expect("test database");
-    let ns = b"initial-gc-blocking";
-    let data = seed_old_gc_record(&pool, ns);
-    let mut cache = BucketTtlCache::new(pool.clone(), ns);
+    let ns = unique_name("initial-gc-blocking");
+    let data = seed_old_gc_record(&pool, ns.as_bytes());
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
     cache.bucket_ms = 1000;
     assert!(cache.gc_once().unwrap());
     assert_gc_deleted_data(&pool, &data);
 }
 
+// Only the tokio and may variants of the GC tests run.
+#[cfg(any(feature = "rt-tokio", feature = "rt-may"))]
 /// Seed an expired record, then a checkpoint far behind its bucket.
 fn seed_gc_record_behind_old_checkpoint(pool: &FDBPool, ns: &[u8]) -> Vec<u8> {
     use crate::database::fdb::trans::FDBTransaction;
@@ -483,6 +678,7 @@ fn seed_gc_record_behind_old_checkpoint(pool: &FDBPool, ns: &[u8]) -> Vec<u8> {
     let loan = pool.try_loan().unwrap();
     let trx = FDBTransaction::new(&loan).unwrap();
     trx.set(&k_gc_checkpoint_for(ns), &1000u64.to_be_bytes())
+        .unwrap()
         .commit_blocking()
         .unwrap();
     data
@@ -492,9 +688,9 @@ fn seed_gc_record_behind_old_checkpoint(pool: &FDBPool, ns: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn gc_skips_empty_buckets_after_the_checkpoint() {
     let pool = start_network_and_pool().expect("test database");
-    let ns = b"gc-skip-async";
-    let data = seed_gc_record_behind_old_checkpoint(&pool, ns);
-    let mut cache = BucketTtlCache::new(pool.clone(), ns);
+    let ns = unique_name("gc-skip-async");
+    let data = seed_gc_record_behind_old_checkpoint(&pool, ns.as_bytes());
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
     cache.bucket_ms = 1000;
     assert!(cache.gc_once().await.unwrap());
     assert_gc_deleted_data(&pool, &data);
@@ -504,9 +700,9 @@ async fn gc_skips_empty_buckets_after_the_checkpoint() {
 #[test]
 fn gc_skips_empty_buckets_after_the_checkpoint() {
     let pool = start_network_and_pool().expect("test database");
-    let ns = b"gc-skip-blocking";
-    let data = seed_gc_record_behind_old_checkpoint(&pool, ns);
-    let mut cache = BucketTtlCache::new(pool.clone(), ns);
+    let ns = unique_name("gc-skip-blocking");
+    let data = seed_gc_record_behind_old_checkpoint(&pool, ns.as_bytes());
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
     cache.bucket_ms = 1000;
     assert!(cache.gc_once().unwrap());
     assert_gc_deleted_data(&pool, &data);
@@ -518,16 +714,18 @@ fn seed_expired_bucket(pool: &FDBPool, ns: &[u8], count: usize) -> (u64, Vec<Vec
     let loan = pool.try_loan().unwrap();
     let trx = FDBTransaction::new(&loan).unwrap();
     let expiry = now_ms() - 600_000;
-    let bucket = bucket_of(expiry, 1000);
+    let bucket = bucket_of(expiry, 1000).unwrap();
     let mut value = expiry.to_be_bytes().to_vec();
     value.extend_from_slice(b"expired");
-    trx.clear(&k_gc_checkpoint_for(ns));
+    trx.clear(&k_gc_checkpoint_for(ns)).unwrap();
     let mut data_keys = Vec::with_capacity(count);
     for i in 0..count {
         let key = format!("row-{i}");
         let data = k_data_for(ns, key.as_bytes());
         trx.set(&data, &value)
-            .set(&k_ttl_for(ns, bucket, key.as_bytes()), b"");
+            .unwrap()
+            .set(&k_ttl_for(ns, bucket, key.as_bytes()), b"")
+            .unwrap();
         data_keys.push(data);
     }
     trx.commit_blocking().unwrap();
@@ -553,30 +751,42 @@ fn assert_bucket_collected(pool: &FDBPool, ns: &[u8], bucket: u64, data_keys: &[
     assert!(rows.is_empty(), "TTL rows remain");
 }
 
+/// The checkpoint stored for `ns`, if any.
+fn read_checkpoint(pool: &FDBPool, ns: &[u8]) -> Option<u64> {
+    use crate::database::fdb::trans::FDBTransaction;
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    trx.get_blocking_value_optional(&k_gc_checkpoint_for(ns), true)
+        .unwrap()
+        .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+}
+
 #[cfg(feature = "rt-tokio")]
 #[tokio::test]
 async fn gc_collects_a_bucket_over_several_batches() {
     let pool = start_network_and_pool().expect("test database");
-    let ns = format!("gc-batches-async-{}", now_ms());
+    let ns = unique_name("gc-batches-async");
     let (bucket, data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1_250);
     let mut cache = BucketTtlCache::new(pool.clone(), ns.as_bytes());
     cache.bucket_ms = 1000;
     cache.gc_batch = 500;
     assert!(cache.gc_once().await.unwrap());
     assert_bucket_collected(&pool, ns.as_bytes(), bucket, &data_keys);
+    assert_eq!(read_checkpoint(&pool, ns.as_bytes()), Some(bucket));
 }
 
 #[cfg(feature = "rt-may")]
 #[test]
 fn gc_collects_a_bucket_over_several_batches() {
     let pool = start_network_and_pool().expect("test database");
-    let ns = format!("gc-batches-blocking-{}", now_ms());
+    let ns = unique_name("gc-batches-blocking");
     let (bucket, data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1_250);
     let mut cache = BucketTtlCache::new(pool.clone(), ns.as_bytes());
     cache.bucket_ms = 1000;
     cache.gc_batch = 500;
     assert!(cache.gc_once().unwrap());
     assert_bucket_collected(&pool, ns.as_bytes(), bucket, &data_keys);
+    assert_eq!(read_checkpoint(&pool, ns.as_bytes()), Some(bucket));
 }
 
 /// GC reads data rows with snapshot reads. A row refreshed by `set` after that
@@ -585,7 +795,7 @@ fn gc_collects_a_bucket_over_several_batches() {
 fn gc_batch_conflicts_with_a_concurrent_refresh() {
     use crate::database::fdb::trans::{FDBRange, FDBTransaction, fdb_error_code};
     let pool = start_network_and_pool().expect("test database");
-    let ns = format!("gc-conflict-{}", now_ms());
+    let ns = unique_name("gc-conflict");
     let (bucket, data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1);
     let (start, end) = pfx_bucket_for(ns.as_bytes(), bucket).unwrap();
     let gc_loan = pool.try_loan().unwrap();
@@ -593,7 +803,7 @@ fn gc_batch_conflicts_with_a_concurrent_refresh() {
 
     let gc = FDBTransaction::new(&gc_loan).unwrap();
     let (rows, _) = gc
-        .get_range_blocking(&FDBRange::exact_prefix(&start, &end, 10))
+        .get_range_blocking(&FDBRange::exact_prefix(&start, &end, 10).snapshot(true))
         .unwrap();
     let targets = gc_targets(ns.as_bytes(), bucket, &rows);
     let values = gc.get_many_blocking(&targets, true).unwrap();
@@ -602,7 +812,11 @@ fn gc_batch_conflicts_with_a_concurrent_refresh() {
     let mut fresh = (now_ms() + 600_000).to_be_bytes().to_vec();
     fresh.extend_from_slice(b"fresh");
     let writer = FDBTransaction::new(&writer_loan).unwrap();
-    writer.set(&data_keys[0], &fresh).commit_blocking().unwrap();
+    writer
+        .set(&data_keys[0], &fresh)
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
 
     stage_gc_batch(&gc, &rows, &targets, &values, now_ms()).unwrap();
     let error = gc
@@ -617,6 +831,135 @@ fn gc_batch_conflicts_with_a_concurrent_refresh() {
             .unwrap(),
         Some(fresh)
     );
+}
+
+/// A writer whose clock lags behind the GC node computes an expiry in a bucket
+/// GC already finished. Its TTL row must land after the checkpoint instead,
+/// where GC will still find it.
+#[test]
+fn set_never_writes_a_ttl_row_behind_the_gc_checkpoint() {
+    use crate::database::fdb::trans::{FDBOwnedRange, FDBTransaction};
+    let pool = start_network_and_pool().expect("test database");
+    let ns = unique_name("ttl-clamp");
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
+    cache.bucket_ms = 1000;
+    // GC already finished a bucket ten buckets past this writer's "now".
+    let checkpoint = bucket_of(now_ms(), 1000).unwrap() + 10_000;
+    let loan = pool.try_loan().unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    trx.set(
+        &k_gc_checkpoint_for(ns.as_bytes()),
+        &checkpoint.to_be_bytes(),
+    )
+    .unwrap()
+    .commit_blocking()
+    .unwrap();
+
+    let (payload, exp_ms) = cache.payload(b"v", Duration::from_millis(1)).unwrap();
+    let trx = FDBTransaction::new(&loan).unwrap();
+    cache
+        .stage_set_blocking(&trx, b"late", &payload, exp_ms)
+        .unwrap();
+    trx.commit_blocking().unwrap();
+
+    let trx = FDBTransaction::new(&loan).unwrap();
+    let all_ttl = FDBOwnedRange::prefix(&ns_key(ns.as_bytes(), TTL_SEG, 0), 10).unwrap();
+    let (rows, _) = trx.get_owned_range_blocking(&all_ttl).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        oldest_bucket(ns.as_bytes(), &rows).unwrap(),
+        Some(checkpoint + 1000)
+    );
+    assert_eq!(
+        rows[0].0,
+        k_ttl_for(ns.as_bytes(), checkpoint + 1000, b"late")
+    );
+}
+
+/// A `set` that read the old checkpoint must not commit after GC moved it:
+/// its TTL row could land in the bucket GC just finished.
+#[test]
+fn set_conflicts_with_a_concurrent_checkpoint_move() {
+    use crate::database::fdb::trans::{FDBTransaction, fdb_error_code};
+    let pool = start_network_and_pool().expect("test database");
+    let ns = unique_name("set-vs-gc");
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
+    cache.bucket_ms = 1000;
+    let writer_loan = pool.try_loan().unwrap();
+    let gc_loan = pool.try_loan().unwrap();
+
+    let (payload, exp_ms) = cache.payload(b"v", Duration::from_millis(1)).unwrap();
+    let writer = FDBTransaction::new(&writer_loan).unwrap();
+    cache
+        .stage_set_blocking(&writer, b"k", &payload, exp_ms)
+        .unwrap();
+
+    // GC finishes the writer's bucket and moves the checkpoint onto it.
+    let gc = FDBTransaction::new(&gc_loan).unwrap();
+    gc.set(
+        &k_gc_checkpoint_for(ns.as_bytes()),
+        &bucket_of(exp_ms, 1000).unwrap().to_be_bytes(),
+    )
+    .unwrap()
+    .commit_blocking()
+    .unwrap();
+
+    let error = writer
+        .commit_blocking()
+        .expect_err("set must not write behind a moved checkpoint");
+    assert_eq!(fdb_error_code(&error), Some(1020), "{error}");
+}
+
+/// GC's last batch moves the checkpoint. If a lagging writer adds a TTL row to
+/// that bucket meanwhile, the GC commit must conflict rather than leave the row
+/// behind the checkpoint, and the retry must collect it.
+#[test]
+fn gc_checkpoint_move_conflicts_with_a_late_ttl_row() {
+    use crate::database::fdb::trans::{FDBTransaction, fdb_error_code};
+    let pool = start_network_and_pool().expect("test database");
+    let ns = unique_name("gc-vs-late-row");
+    let (bucket, mut data_keys) = seed_expired_bucket(&pool, ns.as_bytes(), 1);
+    let mut cache = BucketTtlCache::new(pool.clone(), &ns);
+    cache.bucket_ms = 1000;
+    let gc_loan = pool.try_loan().unwrap();
+    let writer_loan = pool.try_loan().unwrap();
+    let now = now_ms();
+    let limit = cache.gc_limit_bucket(now).unwrap();
+
+    let gc = FDBTransaction::new(&gc_loan).unwrap();
+    assert_eq!(
+        cache.gc_step_blocking(&gc, limit, now).unwrap(),
+        GcStep::Finished
+    );
+
+    // A writer that read the checkpoint before GC adds an expired row there.
+    let late = k_data_for(ns.as_bytes(), b"late");
+    let mut value = (now - 600_000).to_be_bytes().to_vec();
+    value.extend_from_slice(b"late");
+    let writer = FDBTransaction::new(&writer_loan).unwrap();
+    writer
+        .set(&late, &value)
+        .unwrap()
+        .set(&k_ttl_for(ns.as_bytes(), bucket, b"late"), b"")
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+
+    let error = gc
+        .commit_blocking()
+        .expect_err("GC must not move the checkpoint past a new TTL row");
+    assert_eq!(fdb_error_code(&error), Some(1020), "{error}");
+    gc.retry_or_fail_blocking(error).unwrap();
+
+    // The replay sees the late row and collects it with the bucket.
+    assert_eq!(
+        cache.gc_step_blocking(&gc, limit, now).unwrap(),
+        GcStep::Finished
+    );
+    gc.commit_blocking().unwrap();
+    data_keys.push(late);
+    assert_bucket_collected(&pool, ns.as_bytes(), bucket, &data_keys);
+    assert_eq!(read_checkpoint(&pool, ns.as_bytes()), Some(bucket));
 }
 
 #[test]
@@ -644,7 +987,7 @@ async fn cache_ops_wait_for_a_busy_pool() {
     let Some(pool) = start_network_and_pool_sized(1) else {
         panic!("live FoundationDB test requested, but no usable cluster was found");
     };
-    let cache = BucketTtlCache::new(pool.clone(), "test_busy_pool");
+    let cache = BucketTtlCache::new(pool.clone(), unique_name("test_busy_pool"));
 
     // The only handle is busy for 100 ms; `set` waits for it instead of failing.
     let releaser = {
@@ -671,6 +1014,7 @@ async fn cache_ops_wait_for_a_busy_pool() {
     let loan = pool.try_loan().unwrap();
     let error = short.get(b"busy").await.expect_err("pool stays busy");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("all 1 handles"), "{error}");
     drop(loan);
 
     assert_eq!(
@@ -686,7 +1030,7 @@ fn cache_ops_wait_for_a_busy_pool() {
     let Some(pool) = start_network_and_pool_sized(1) else {
         panic!("live FoundationDB test requested, but no usable cluster was found");
     };
-    let cache = BucketTtlCache::new(pool.clone(), "test_busy_pool_blocking");
+    let cache = BucketTtlCache::new(pool.clone(), unique_name("test_busy_pool_blocking"));
 
     // The only handle is busy for 100 ms; `set` waits for it instead of failing.
     let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -711,6 +1055,7 @@ fn cache_ops_wait_for_a_busy_pool() {
     let loan = pool.try_loan().unwrap();
     let error = short.get(b"busy").expect_err("pool stays busy");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("all 1 handles"), "{error}");
     drop(loan);
 
     assert_eq!(cache.get(b"busy").unwrap().as_deref(), Some(&b"v"[..]));

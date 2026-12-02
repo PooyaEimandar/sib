@@ -93,6 +93,12 @@ pub enum FDBTransactionOption {
     AuthorizationToken = 2000,
 }
 
+/// A range read. `snapshot` defaults to `false` in every constructor: the read
+/// adds a read conflict range, so a transaction committed through `run` (or a
+/// manual retry loop) aborts and replays when another transaction changed the
+/// range after it was read. Set `snapshot: true` only for reads that may
+/// observe stale data without breaking correctness, such as read-only scans
+/// or scans protected by explicit conflict ranges.
 pub struct FDBRange<'a> {
     pub begin_key: &'a [u8],
     pub begin_or_equal: bool,
@@ -137,7 +143,7 @@ impl<'a> FDBRange<'a> {
             target_bytes: 1 << 20,
             mode: FDBStreamingMode::WantAll,
             iteration: 0,
-            snapshot: true,
+            snapshot: false,
             reverse: false,
         }
     }
@@ -145,8 +151,15 @@ impl<'a> FDBRange<'a> {
     pub fn exact_prefix(prefix: &'a [u8], end: &'a [u8], limit: i32) -> Self {
         Self::between(prefix, end, limit)
     }
+
+    /// Opt in to (or out of) a snapshot read, which adds no read conflict.
+    pub fn snapshot(mut self, snapshot: bool) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
 }
 
+/// An owned [`FDBRange`]. Like it, `snapshot` defaults to `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FDBOwnedRange {
     pub begin_key: Vec<u8>,
@@ -176,7 +189,7 @@ impl FDBOwnedRange {
             target_bytes: 1 << 20,
             mode: FDBStreamingMode::WantAll,
             iteration: 0,
-            snapshot: true,
+            snapshot: false,
             reverse: false,
         }
     }
@@ -278,12 +291,48 @@ pub fn fdb_error_code(error: &std::io::Error) -> Option<i32> {
         .map(|e| e.code)
 }
 
+/// The FDB error code of a waited-on future. A future that is still not ready
+/// after its wait (the network was stopped, or the async callback could not be
+/// registered) is an error rather than a success code.
+pub(crate) fn ready_code(fut: &FDBFuture) -> std::io::Result<i32> {
+    if !fut.is_ready() {
+        if crate::database::fdb::network::is_network_stopped() {
+            return Err(crate::database::fdb::network::network_stopped_error());
+        }
+        return Err(std::io::Error::other(
+            "FDB future is not ready after waiting",
+        ));
+    }
+    Ok(fut.get_error_code())
+}
+
+/// `Ok` when a waited-on future completed without an FDB error.
+pub(crate) fn ready_result(fut: &FDBFuture) -> std::io::Result<()> {
+    match ready_code(fut)? {
+        0 => Ok(()),
+        code => Err(fdb_err(code)),
+    }
+}
+
+/// The length of a buffer passed to the C API, which takes `int` lengths.
+/// FDB itself rejects keys over 10,000 bytes and values over 100,000 bytes
+/// (`key_too_large` / `value_too_large`); this only guards the conversion.
+#[inline]
+fn c_len(bytes: &[u8], what: &str) -> std::io::Result<i32> {
+    i32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "FDB {what} of {} bytes is longer than i32::MAX",
+                bytes.len()
+            ),
+        )
+    })
+}
+
 /// The value of a ready `get` future; `None` when the key is absent.
 fn optional_value(fut: &FDBFuture) -> std::io::Result<Option<Vec<u8>>> {
-    let code = fut.get_error_code();
-    if code != 0 {
-        return Err(fdb_err(code));
-    }
+    ready_result(fut)?;
     match fut.get_value() {
         Ok(v) => Ok(Some(v.to_vec())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -293,16 +342,35 @@ fn optional_value(fut: &FDBFuture) -> std::io::Result<Option<Vec<u8>>> {
 
 #[inline]
 pub(crate) fn fdb_err(code: i32) -> std::io::Error {
+    std::io::Error::other(FDBError {
+        code,
+        message: fdb_error_message(code),
+    })
+}
+
+/// Like [`fdb_err`], with `context` in front of FDB's message. The code stays
+/// available through [`fdb_error_code`].
+pub(crate) fn fdb_err_context(code: i32, context: &str) -> std::io::Error {
+    std::io::Error::other(FDBError {
+        code,
+        message: format!("{context}: {}", fdb_error_message(code)),
+    })
+}
+
+fn fdb_error_message(code: i32) -> String {
     let cstr = unsafe { foundationdb_sys::fdb_get_error(code) };
-    let s = unsafe { CStr::from_ptr(cstr) }
+    if cstr.is_null() {
+        return String::from("unknown error");
+    }
+    unsafe { CStr::from_ptr(cstr) }
         .to_string_lossy()
-        .into_owned();
-    std::io::Error::other(FDBError { code, message: s })
+        .into_owned()
 }
 
 impl FDBTransaction {
     #[inline]
     pub fn new(db: &FDB) -> std::io::Result<Self> {
+        crate::database::fdb::network::ensure_network_running()?;
         let mut trs: *mut foundationdb_sys::FDBTransaction = std::ptr::null_mut();
         let rc = unsafe { foundationdb_sys::fdb_database_create_transaction(db.db, &mut trs) };
         if rc != 0 {
@@ -311,63 +379,84 @@ impl FDBTransaction {
         Ok(Self { trs })
     }
 
+    /// Adopt a future the C API just returned, failing fast once the network
+    /// has been stopped (the future could never complete).
     #[inline]
-    pub fn clear(&self, key: &[u8]) -> &Self {
-        unsafe {
-            foundationdb_sys::fdb_transaction_clear(self.trs, key.as_ptr(), key.len() as i32)
-        };
-        self
+    fn adopt(raw: *mut foundationdb_sys::FDBFuture) -> std::io::Result<FDBFuture> {
+        // SAFETY: `raw` was just returned by an FDB call that transfers
+        // ownership of a new future to the caller.
+        let fut = unsafe { FDBFuture::new(raw) }?;
+        crate::database::fdb::network::ensure_network_running()?;
+        Ok(fut)
     }
 
+    /// Stage a clear of `key`. Errors only if `key` is too long for the C API.
     #[inline]
-    pub fn set(&self, key: &[u8], value: &[u8]) -> &Self {
+    pub fn clear(&self, key: &[u8]) -> std::io::Result<&Self> {
+        let key_len = c_len(key, "key")?;
+        unsafe { foundationdb_sys::fdb_transaction_clear(self.trs, key.as_ptr(), key_len) };
+        Ok(self)
+    }
+
+    /// Stage a write. Errors only if `key` or `value` is too long for the C API.
+    #[inline]
+    pub fn set(&self, key: &[u8], value: &[u8]) -> std::io::Result<&Self> {
+        let key_len = c_len(key, "key")?;
+        let value_len = c_len(value, "value")?;
         unsafe {
             foundationdb_sys::fdb_transaction_set(
                 self.trs,
                 key.as_ptr(),
-                key.len() as i32,
+                key_len,
                 value.as_ptr(),
-                value.len() as i32,
+                value_len,
             )
         };
-        self
+        Ok(self)
     }
 
+    /// Stage a clear of `[start, end)`. Errors only if a key is too long for
+    /// the C API.
     #[inline]
-    pub fn clear_range(&self, start: &[u8], end: &[u8]) -> &Self {
+    pub fn clear_range(&self, start: &[u8], end: &[u8]) -> std::io::Result<&Self> {
+        let start_len = c_len(start, "range begin key")?;
+        let end_len = c_len(end, "range end key")?;
         unsafe {
             foundationdb_sys::fdb_transaction_clear_range(
                 self.trs,
                 start.as_ptr(),
-                start.len() as i32,
+                start_len,
                 end.as_ptr(),
-                end.len() as i32,
+                end_len,
             )
         };
-        self
+        Ok(self)
     }
 
+    /// Set a transaction option. Returns FDB's error if it rejects the option
+    /// or its value.
     #[inline]
-    pub fn set_option(&self, option: FDBTransactionOption, value: &[u8]) -> &Self {
+    pub fn set_option(&self, option: FDBTransactionOption, value: &[u8]) -> std::io::Result<()> {
         let (ptr, len) = if value.is_empty() {
             (std::ptr::null(), 0)
         } else {
-            (value.as_ptr(), value.len() as i32)
+            (value.as_ptr(), c_len(value, "option value")?)
         };
-        unsafe { foundationdb_sys::fdb_transaction_set_option(self.trs, option as u32, ptr, len) };
-        self
+        let rc = unsafe {
+            foundationdb_sys::fdb_transaction_set_option(self.trs, option as u32, ptr, len)
+        };
+        if rc != 0 {
+            return Err(fdb_err(rc));
+        }
+        Ok(())
     }
 
     #[inline]
     pub fn get(&self, key: &[u8], snapshot: bool) -> std::io::Result<FDBFuture> {
-        unsafe {
-            FDBFuture::new(foundationdb_sys::fdb_transaction_get(
-                self.trs,
-                key.as_ptr(),
-                key.len() as i32,
-                snapshot as i32,
-            ))
-        }
+        let key_len = c_len(key, "key")?;
+        Self::adopt(unsafe {
+            foundationdb_sys::fdb_transaction_get(self.trs, key.as_ptr(), key_len, snapshot as i32)
+        })
     }
 
     /// Read once. Errors must retry the entire transaction, for example with `run`.
@@ -414,13 +503,15 @@ impl FDBTransaction {
 
     /// Add a read conflict on `[begin, end)`.
     pub fn add_read_conflict_range(&self, begin: &[u8], end: &[u8]) -> std::io::Result<()> {
+        let begin_len = c_len(begin, "conflict range begin key")?;
+        let end_len = c_len(end, "conflict range end key")?;
         let rc = unsafe {
             foundationdb_sys::fdb_transaction_add_conflict_range(
                 self.trs,
                 begin.as_ptr(),
-                begin.len() as i32,
+                begin_len,
                 end.as_ptr(),
-                end.len() as i32,
+                end_len,
                 foundationdb_sys::FDBConflictRangeType_FDB_CONFLICT_RANGE_TYPE_READ,
             )
         };
@@ -444,15 +535,17 @@ impl FDBTransaction {
     /// Returns a future for range read. (Used only inside retry loop below.)
     #[inline]
     pub fn get_range<'a>(&self, range: &FDBRange<'a>) -> std::io::Result<FDBFuture> {
-        unsafe {
-            FDBFuture::new(foundationdb_sys::fdb_transaction_get_range(
+        let begin_len = c_len(range.begin_key, "range begin key")?;
+        let end_len = c_len(range.end_key, "range end key")?;
+        Self::adopt(unsafe {
+            foundationdb_sys::fdb_transaction_get_range(
                 self.trs,
                 range.begin_key.as_ptr(),
-                range.begin_key.len() as i32,
+                begin_len,
                 range.begin_or_equal as i32,
                 range.begin_offset,
                 range.end_key.as_ptr(),
-                range.end_key.len() as i32,
+                end_len,
                 range.end_or_equal as i32,
                 range.end_offset,
                 range.limit,
@@ -461,15 +554,12 @@ impl FDBTransaction {
                 range.iteration,
                 range.snapshot as i32,
                 range.reverse as i32,
-            ))
-        }
+            )
+        })
     }
 
     fn parse_range_result(fut: &FDBFuture) -> std::io::Result<FDBRangeResult> {
-        let code = fut.get_error_code();
-        if code != 0 {
-            return Err(fdb_err(code)); // use your FDB error mapper
-        }
+        ready_result(fut)?;
 
         let mut kvs_ptr: *const foundationdb_sys::FDBKeyValue = std::ptr::null();
         let mut count: i32 = 0;
@@ -577,7 +667,7 @@ impl FDBTransaction {
 
     #[inline]
     pub fn commit(&self) -> std::io::Result<FDBFuture> {
-        unsafe { FDBFuture::new(foundationdb_sys::fdb_transaction_commit(self.trs)) }
+        Self::adopt(unsafe { foundationdb_sys::fdb_transaction_commit(self.trs) })
     }
 
     /// Simple blocking commit (no replay). Keep for niche cases.
@@ -585,34 +675,27 @@ impl FDBTransaction {
     pub fn commit_blocking(&self) -> std::io::Result<()> {
         let fut = self.commit()?;
         fut.wait();
-        let code = fut.get_error_code();
-        if code != 0 {
-            return Err(fdb_err(code));
-        }
-        Ok(())
+        ready_result(&fut)
     }
 
     #[inline]
     pub fn watch(&self, key: &[u8]) -> std::io::Result<FDBFuture> {
-        unsafe {
-            FDBFuture::new(foundationdb_sys::fdb_transaction_watch(
-                self.trs,
-                key.as_ptr(),
-                key.len() as i32,
-            ))
-        }
+        let key_len = c_len(key, "key")?;
+        Self::adopt(unsafe {
+            foundationdb_sys::fdb_transaction_watch(self.trs, key.as_ptr(), key_len)
+        })
+    }
+
+    #[inline]
+    fn on_error_future(&self, code: i32) -> std::io::Result<FDBFuture> {
+        Self::adopt(unsafe { foundationdb_sys::fdb_transaction_on_error(self.trs, code) })
     }
 
     #[inline]
     fn on_error_blocking(&self, code: i32) -> std::io::Result<()> {
-        let fut =
-            unsafe { FDBFuture::new(foundationdb_sys::fdb_transaction_on_error(self.trs, code)) }?;
+        let fut = self.on_error_future(code)?;
         fut.wait();
-        let rc = fut.get_error_code();
-        if rc != 0 {
-            return Err(fdb_err(rc));
-        }
-        Ok(())
+        ready_result(&fut)
     }
 }
 
@@ -672,22 +755,13 @@ impl FDBTransaction {
     pub async fn commit_async(&self) -> std::io::Result<()> {
         let fut = self.commit()?;
         fut.ready().await;
-        let code = fut.get_error_code();
-        if code != 0 {
-            return Err(fdb_err(code));
-        }
-        Ok(())
+        ready_result(&fut)
     }
 
     async fn on_error_async(&self, code: i32) -> std::io::Result<()> {
-        let fut =
-            unsafe { FDBFuture::new(foundationdb_sys::fdb_transaction_on_error(self.trs, code)) }?;
+        let fut = self.on_error_future(code)?;
         fut.ready().await;
-        let rc = fut.get_error_code();
-        if rc != 0 {
-            return Err(fdb_err(rc));
-        }
-        Ok(())
+        ready_result(&fut)
     }
 
     /// Prepare the next attempt after `error`. An FDB error goes through
@@ -740,7 +814,7 @@ where
         // commit
         let fut = trx.commit()?;
         fut.wait();
-        let code = fut.get_error_code();
+        let code = ready_code(&fut)?;
 
         if code == 0 {
             return Ok(out);

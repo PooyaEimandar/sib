@@ -12,6 +12,8 @@ pub(crate) struct H3Limits {
     /// connection that has had no live request for this long. Zero disables it.
     pub(crate) io_timeout: Duration,
     pub(crate) max_request_body_bytes: usize,
+    /// SETTINGS_MAX_FIELD_SECTION_SIZE: largest request header section accepted.
+    pub(crate) max_field_section_size: u64,
     /// Advertise extended CONNECT (RFC 9220).
     pub(crate) enable_connect_protocol: bool,
 }
@@ -37,14 +39,16 @@ pub(crate) async fn serve<T>(
     limits: H3Limits,
 ) -> std::io::Result<()>
 where
-    T: HAsyncService + Send + 'static,
+    T: HAsyncService<super::h3_session::H3Session> + Send + 'static,
 {
     use crate::network::http::{h3_session::H3Session, session::scope::ConnScope};
 
     let limit = limits.limit();
     let quic = connection.clone();
     let mut builder = h3::server::builder();
-    builder.enable_extended_connect(limits.enable_connect_protocol);
+    builder
+        .enable_extended_connect(limits.enable_connect_protocol)
+        .max_field_section_size(limits.max_field_section_size);
     let handshake = within(
         limit,
         builder.build::<h3_quinn::Connection, bytes::Bytes>(h3_quinn::Connection::new(connection)),
@@ -101,11 +105,11 @@ where
                             return;
                         }
                     };
-                    let mut session = H3Session::new(peer_addr, req, stream)
-                        .with_max_request_body_bytes(max_body);
-                    if let Err(e) = service.call(&mut session).await {
-                        error!("h3 service error: {e}");
-                    }
+                    H3Session::new(peer_addr, req, stream)
+                        .with_max_request_body_bytes(max_body)
+                        .with_send_timeout(limit)
+                        .serve(&*service)
+                        .await;
                 }));
             }
             Ok(None) => break, // graceful close
@@ -123,7 +127,7 @@ where
 }
 
 /// `fut`, or `None` once `limit` has passed (never without a limit).
-async fn within<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
+pub(crate) async fn within<F: Future>(limit: Option<Duration>, fut: F) -> Option<F::Output> {
     futures_lite::future::or(async { Some(fut.await) }, async {
         sleep(limit).await;
         None
@@ -176,3 +180,7 @@ async fn yield_now() {
 async fn yield_now() {
     tokio::task::yield_now().await;
 }
+
+#[cfg(all(test, feature = "rt-tokio", not(feature = "rt-glommio")))]
+#[path = "../../../tests/unit/network/http/h3_tests.rs"]
+mod tests;

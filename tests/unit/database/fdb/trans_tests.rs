@@ -19,12 +19,12 @@ fn run_replays_writes_after_a_read_error() {
     let mut attempts = 0;
     run(&db, |trx| {
         attempts += 1;
-        trx.set_option(FDBTransactionOption::Timeout, &5000_i64.to_le_bytes());
+        trx.set_option(FDBTransactionOption::Timeout, &5000_i64.to_le_bytes())?;
         if attempts == 1 {
             // An old read version deterministically triggers transaction_too_old.
             unsafe { foundationdb_sys::fdb_transaction_set_read_version(trx.trs, 1) };
         }
-        trx.set(key, b"preserved");
+        trx.set(key, b"preserved")?;
         trx.get_blocking_value_optional(b"sib-tests/unrelated-read", false)?;
         Ok(FDBTransactionOutcome::Ok(()))
     })
@@ -37,7 +37,7 @@ fn run_replays_writes_after_a_read_error() {
             .as_deref(),
         Some(&b"preserved"[..])
     );
-    trx.clear(key).commit_blocking().unwrap();
+    trx.clear(key).unwrap().commit_blocking().unwrap();
 }
 
 #[cfg(feature = "rt-tokio")]
@@ -45,9 +45,11 @@ fn run_replays_writes_after_a_read_error() {
 async fn async_read_failure_does_not_silently_reset_transaction() {
     let db = live_db();
     let trx = FDBTransaction::new(&db).unwrap();
-    trx.set_option(FDBTransactionOption::Timeout, &5000_i64.to_le_bytes());
+    trx.set_option(FDBTransactionOption::Timeout, &5000_i64.to_le_bytes())
+        .unwrap();
     unsafe { foundationdb_sys::fdb_transaction_set_read_version(trx.trs, 1) };
-    trx.set(b"sib-tests/failed-read-write", b"must-not-partially-commit");
+    trx.set(b"sib-tests/failed-read-write", b"must-not-partially-commit")
+        .unwrap();
     let error = trx
         .get_async_value_optional(b"sib-tests/unrelated-read", false)
         .await
@@ -77,7 +79,8 @@ fn owned_prefix_range_covers_keys_with_ff_suffix() {
     assert!(inside.as_slice() >= range.begin_key.as_slice());
     assert!(inside.as_slice() < range.end_key.as_slice());
     assert_eq!(range.limit, 100);
-    assert!(range.snapshot);
+    // Range reads add conflicts unless the caller opts in to a snapshot.
+    assert!(!range.snapshot);
 }
 
 #[test]
@@ -177,7 +180,12 @@ fn get_many_returns_values_in_key_order() {
     let b = b"sib-tests/get-many/b";
     let c = b"sib-tests/get-many/c";
     let trx = FDBTransaction::new(&db).unwrap();
-    trx.set(a, b"1").clear(b).set(c, b"3");
+    trx.set(a, b"1")
+        .unwrap()
+        .clear(b)
+        .unwrap()
+        .set(c, b"3")
+        .unwrap();
     trx.commit_blocking().unwrap();
 
     let trx = FDBTransaction::new(&db).unwrap();
@@ -185,7 +193,12 @@ fn get_many_returns_values_in_key_order() {
         .get_many_blocking(&[&a[..], &b[..], &c[..]], true)
         .unwrap();
     assert_eq!(values, vec![Some(b"1".to_vec()), None, Some(b"3".to_vec())]);
-    trx.clear(a).clear(c).commit_blocking().unwrap();
+    trx.clear(a)
+        .unwrap()
+        .clear(c)
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
 }
 
 #[cfg(feature = "rt-tokio")]
@@ -195,13 +208,13 @@ async fn get_many_async_returns_values_in_key_order() {
     let a = b"sib-tests/get-many-async/a";
     let b = b"sib-tests/get-many-async/b";
     let trx = FDBTransaction::new(&db).unwrap();
-    trx.set(a, b"1").clear(b);
+    trx.set(a, b"1").unwrap().clear(b).unwrap();
     trx.commit_async().await.unwrap();
 
     let trx = FDBTransaction::new(&db).unwrap();
     let values = trx.get_many_async(&[&a[..], &b[..]], true).await.unwrap();
     assert_eq!(values, vec![Some(b"1".to_vec()), None]);
-    trx.clear(a);
+    trx.clear(a).unwrap();
     trx.commit_async().await.unwrap();
 }
 
@@ -241,7 +254,7 @@ fn may_wait_parks_only_the_coroutine() {
             may::coroutine::spawn(move || {
                 may::coroutine::sleep(std::time::Duration::from_millis(100));
                 let trx = FDBTransaction::new(&db).unwrap();
-                trx.set(key.as_bytes(), b"changed");
+                trx.set(key.as_bytes(), b"changed").unwrap();
                 trx.commit_blocking().unwrap();
             })
         }
@@ -254,5 +267,80 @@ fn may_wait_parks_only_the_coroutine() {
     watcher.join().unwrap();
     writer.join().unwrap();
     let trx = FDBTransaction::new(&db).unwrap();
-    trx.clear(key.as_bytes()).commit_blocking().unwrap();
+    trx.clear(key.as_bytes())
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+}
+
+/// Range reads are not snapshots by default: a range changed by another
+/// transaction after it was read makes the reader's commit conflict, so `run`
+/// replays it instead of losing the update.
+#[test]
+fn range_reads_add_conflicts_by_default() {
+    let db = live_db();
+    let prefix = crate::database::fdb::test_shared::unique_name("sib-tests/range-conflict");
+    let a = format!("{prefix}/a");
+    let b = format!("{prefix}/b");
+    let total = format!("{prefix}-total");
+    let seed = FDBTransaction::new(&db).unwrap();
+    seed.set(a.as_bytes(), b"1")
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+
+    let reader = FDBTransaction::new(&db).unwrap();
+    let range = FDBOwnedRange::prefix(prefix.as_bytes(), 10).unwrap();
+    let (rows, _) = reader.get_owned_range_blocking(&range).unwrap();
+    assert_eq!(rows.len(), 1);
+
+    let writer = FDBTransaction::new(&db).unwrap();
+    writer
+        .set(b.as_bytes(), b"1")
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+
+    reader.set(total.as_bytes(), b"1").unwrap();
+    let error = reader
+        .commit_blocking()
+        .expect_err("a stale range read must not commit");
+    assert_eq!(fdb_error_code(&error), Some(1020), "{error}");
+
+    // Opting in to a snapshot read keeps the old, conflict-free behavior.
+    let reader = FDBTransaction::new(&db).unwrap();
+    reader
+        .get_owned_range_blocking(&range.clone().snapshot(true))
+        .unwrap();
+    let writer = FDBTransaction::new(&db).unwrap();
+    writer
+        .clear(a.as_bytes())
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+    reader.set(total.as_bytes(), b"2").unwrap();
+    reader.commit_blocking().unwrap();
+
+    let cleanup = FDBTransaction::new(&db).unwrap();
+    cleanup
+        .clear_range(prefix.as_bytes(), &prefix_end(prefix.as_bytes()).unwrap())
+        .unwrap()
+        .clear(total.as_bytes())
+        .unwrap()
+        .commit_blocking()
+        .unwrap();
+}
+
+#[test]
+fn database_creation_errors_name_the_cluster_file() {
+    crate::database::fdb::test_shared::fdb_test_network_start().expect("FDB network");
+    let path = "/nonexistent/sib-tests/fdb.cluster";
+    match FDB::new(path) {
+        // Some client versions defer cluster file errors to the first read.
+        Ok(_) => {}
+        Err(error) => {
+            assert!(fdb_error_code(&error).is_some(), "{error}");
+            assert!(error.to_string().contains(path), "{error}");
+        }
+    }
 }

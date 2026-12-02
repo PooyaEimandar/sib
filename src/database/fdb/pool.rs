@@ -125,6 +125,23 @@ impl<T> Pool<T> {
         self.pop_slot()
     }
 
+    /// The error of a loan that waited `timeout` without a free handle.
+    #[cfg(any(
+        feature = "rt-may",
+        feature = "rt-tokio",
+        all(feature = "rt-glommio", target_os = "linux")
+    ))]
+    fn loan_timeout_error(&self, timeout: std::time::Duration) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out after {timeout:?} waiting for a free FDB pool handle: all {} handles \
+                 are loaned out (raise the pool size or the loan timeout)",
+                self.inner.slots.len()
+            ),
+        )
+    }
+
     /// Take a free index for a caller that already holds its permit.
     fn pop_slot(&self) -> Option<Loan<'_, T>> {
         let loan = self.inner.freelist.pop().map(|idx| Loan {
@@ -154,10 +171,7 @@ impl<T> Pool<T> {
                 return Ok(loan);
             }
             if start.elapsed() >= timeout {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "FDB pool acquire (may) got timed out",
-                ));
+                return Err(self.loan_timeout_error(timeout));
             }
             // yield/sleep cooperatively
             coroutine::yield_now();
@@ -180,12 +194,7 @@ impl<T> Pool<T> {
         match time::timeout(timeout, self.inner.permits.acquire()).await {
             Ok(Ok(permit)) => permit.forget(),
             Ok(Err(_closed)) => return Err(std::io::Error::other("FDB pool is closed")),
-            Err(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "FDB pool acquire (tokio) got timed out",
-                ));
-            }
+            Err(_) => return Err(self.loan_timeout_error(timeout)),
         }
         self.pop_slot()
             .ok_or_else(|| std::io::Error::other("FDB pool free list lost a slot"))
@@ -202,10 +211,7 @@ impl<T> Pool<T> {
                 return Ok(loan);
             }
             if start.elapsed() >= timeout {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "FDB pool acquire (glommio) got timed out",
-                ));
+                return Err(self.loan_timeout_error(timeout));
             }
             glommio::timer::sleep(backoff).await;
             backoff = (backoff * 2).min(std::time::Duration::from_millis(2));
@@ -213,7 +219,19 @@ impl<T> Pool<T> {
     }
 }
 
-/// FDB pool wrapper
+/// A fixed pool of FDB database handles, loaned out one per operation.
+///
+/// Trade-offs to keep in mind:
+/// - FoundationDB recommends one `FDBDatabase` handle per process: a handle
+///   is thread-safe and multiplexes any number of concurrent transactions over
+///   the single network thread. Several handles add client-side state and
+///   connections without adding throughput. A pool size of 1 shared by all
+///   tasks is valid as long as loans are short.
+/// - A loan is held for the whole operation (e.g. a cache `set` keeps its
+///   handle until the commit and any retries finish), so the pool size is a
+///   hard cap on concurrent operations. Callers beyond it wait up to their
+///   loan timeout and then fail with `ErrorKind::TimedOut` and a message that
+///   names the pool size.
 #[derive(Clone)]
 pub struct FDBPool {
     pool: Pool<FDB>,

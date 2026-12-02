@@ -59,11 +59,6 @@ jobs:
           rustup default stable
           rustup target add ${{ matrix.target }}
 
-      # Cargo.lock is not committed for this library. Resolve dependencies once
-      # so subsequent --locked commands use the same versions in this job.
-      - name: Generate lockfile
-        run: cargo generate-lockfile
-
       - name: Configure AArch64 cross toolchain env
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
@@ -83,7 +78,7 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           mkdir -p .cargo
-          cat > .cargo/config.toml <<'EOF'
+          cat >> .cargo/config.toml <<'EOF'
           [target.aarch64-unknown-linux-gnu]
           linker = "aarch64-linux-gnu-gcc"
           ar = "aarch64-linux-gnu-ar"
@@ -98,8 +93,8 @@ jobs:
           rustup component add clippy
           # Lint each runtime so lints in runtime-gated code (may/glommio) can't drift.
           cargo clippy --locked --all-targets --no-default-features --features "$NETWORK_FEATURES,db-fdb" -- -D warnings
-          cargo clippy --all-targets --no-default-features --features "rt-may net-h1-server db-fdb" -- -D warnings
-          cargo clippy --all-targets --no-default-features --features "rt-glommio net-h2-server db-fdb" -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features --features "rt-may net-h1-server db-fdb" -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features --features "rt-glommio net-h2-server db-fdb" -- -D warnings
 
       # HTTP/3 is Linux-only and not part of NETWORK_FEATURES; lint it alone, with
       # the other servers, and on glommio so feature-gated code cannot rot.
@@ -109,6 +104,14 @@ jobs:
           cargo clippy --locked --all-targets --no-default-features --features "rt-tokio net-h3-server" -- -D warnings
           cargo clippy --locked --all-targets --no-default-features --features "$NETWORK_FEATURES,net-h3-server,net-ratelimiter" -- -D warnings
           cargo clippy --locked --all-targets --no-default-features --features "rt-glommio net-h2-server net-h3-server net-file-server net-ratelimiter" -- -D warnings
+
+      # Streaming (GStreamer + str0m) and Kafka are gated behind features that the
+      # network set above leaves out; lint them so they cannot rot unseen.
+      - name: Run Clippy (streaming + Kafka)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo clippy --locked --all-targets --no-default-features --features "stm-webrtc-sender stm-udp-sender stm-udp-receiver" -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features --features "rt-tokio net-kafka-cli" -- -D warnings
 
       - name: Build
         run: cargo build --locked --release --target=${{ matrix.target }} --no-default-features --features "$NETWORK_FEATURES"
@@ -124,17 +127,29 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo test --locked --release --no-default-features --features "$NETWORK_FEATURES,net-ratelimiter,db-fdb"
 
+      - name: Test (HTTP/3)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo test --locked --release --no-default-features --features "rt-tokio net-h3-server net-ratelimiter"
+
+      # Tests that need a display, a live video sender or a Kafka broker are
+      # #[ignore]d; the rest run headless.
+      - name: Test (streaming + Kafka)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo test --locked --release --no-default-features --features "stm-webrtc-sender stm-udp-sender stm-udp-receiver"
+          cargo test --locked --release --no-default-features --features "rt-tokio net-kafka-cli"
+
       # Exercise the FDB layer on the other two runtimes against the same live cluster.
       # The async cache/futures path is shared by tokio + glommio; `may` uses the
       # blocking path. Run once on the host (x86_64); the aarch64 matrix entry
       # cross-compiles and cannot run these.
       - name: Test (may runtime + FDB)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo test --release --no-default-features --features "rt-may db-fdb"
+        run: cargo test --locked --release --no-default-features --features "rt-may db-fdb"
 
       - name: Test (glommio runtime + FDB)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo test --release --no-default-features --features "rt-glommio db-fdb"
+        run: cargo test --locked --release --no-default-features --features "rt-glommio db-fdb"
 
   windows:
     name: Windows x86_64
@@ -155,9 +170,6 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup component add clippy
-
-      - name: Generate lockfile
-        run: cargo generate-lockfile
 
       - name: Run Clippy
         run: cargo clippy --locked --all-targets --no-default-features --features "$env:NETWORK_FEATURES" -- -D warnings
@@ -190,9 +202,6 @@ jobs:
           rustup default stable
           rustup target add ${{ matrix.target }}
 
-      - name: Generate lockfile
-        run: cargo generate-lockfile
-
       - name: Install NDK
         uses: nttld/setup-ndk@v1
         with:
@@ -202,8 +211,10 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
 
-      - name: Build
-        run: cargo ndk -t ${{ matrix.target }} -o ./target build --locked --release --no-default-features --features "$NETWORK_FEATURES"
+      # Links a cdylib as an Android app's wrapper crate would; the package
+      # itself builds only an rlib.
+      - name: Build (cdylib)
+        run: cargo ndk -t ${{ matrix.target }} rustc --locked --release --lib --crate-type cdylib --no-default-features --features "$NETWORK_FEATURES"
 
   apple:
     name: Apple (macOS & iOS)
@@ -228,9 +239,6 @@ jobs:
           rustup target add aarch64-apple-darwin
           rustup target add aarch64-apple-ios
 
-      - name: Generate lockfile
-        run: cargo generate-lockfile
-
       - name: Run Clippy
         run: cargo clippy --locked --all-targets --no-default-features --features "$NETWORK_FEATURES,db-fdb" -- -D warnings
 
@@ -244,6 +252,6 @@ jobs:
         env:
           # net-h1-server's may/nix socket bindings do not compile on iOS.
           IOS_NETWORK_FEATURES: rt-tokio,net-h2-server,net-file-server,net-ws-server,net-wt-server
-        run: |
-          cargo install cargo-lipo
-          cargo lipo --locked --release --targets=aarch64-apple-ios --no-default-features --features "$IOS_NETWORK_FEATURES"
+        # Links a staticlib as an iOS app's wrapper crate would; the package
+        # itself builds only an rlib.
+        run: cargo rustc --locked --release --lib --crate-type staticlib --target aarch64-apple-ios --no-default-features --features "$IOS_NETWORK_FEATURES"

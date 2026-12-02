@@ -6,7 +6,7 @@ use crate::stream::{
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::{Arc, Mutex};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Clone)]
 pub struct Config {
@@ -19,6 +19,48 @@ pub struct Config {
     pub ping: u32,
     pub protocol: Protocol,
     pub codec: Codec,
+}
+
+/// Narrowest and widest accepted frame dimension, in pixels.
+const DIM_RANGE: (u32, u32) = (16, 8192);
+/// Accepted frame rates.
+const FPS_RANGE: (u32, u32) = (1, 240);
+/// Accepted bitrates, in kbps.
+const KBPS_RANGE: (u32, u32) = (100, 200_000);
+
+/// A requested resolution made usable by the encoders and caps: even
+/// dimensions within [`DIM_RANGE`]. `None` for a zero dimension, which no
+/// clamping makes meaningful.
+fn sanitize_resolution(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let dim = |v: u32| v.clamp(DIM_RANGE.0, DIM_RANGE.1) & !1;
+    Some((dim(width), dim(height)))
+}
+
+/// A requested frame rate within [`FPS_RANGE`]; `None` for zero.
+fn sanitize_fps(fps: u32) -> Option<u32> {
+    (fps != 0).then(|| fps.min(FPS_RANGE.1))
+}
+
+fn sanitize_bitrate(kbps: u32) -> u32 {
+    kbps.clamp(KBPS_RANGE.0, KBPS_RANGE.1)
+}
+
+impl Config {
+    /// These settings limited to what the pipeline accepts. Zero
+    /// dimensions or frame rate fall back to 640x480 and 30 fps.
+    fn sanitized(&self) -> Self {
+        let (width, height) = sanitize_resolution(self.width, self.height).unwrap_or((640, 480));
+        Self {
+            width,
+            height,
+            fps: sanitize_fps(self.fps).unwrap_or(30),
+            bitrate: sanitize_bitrate(self.bitrate),
+            ..self.clone()
+        }
+    }
 }
 
 pub struct Sender {
@@ -92,6 +134,10 @@ impl Sender {
         set_pipeline_state(&pipeline, gst::State::Playing)?;
         info!("GStreamer pipeline started");
 
+        // AV1 bitrate changes waiting for a rebuild, which they get at most
+        // once per AV1_REBUILD_MIN_INTERVAL.
+        let mut av1_rebuilds = RebuildLimiter::default();
+
         loop {
             if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(10)) {
                 match msg.view() {
@@ -116,16 +162,24 @@ impl Sender {
                 for cmd in batch {
                     match cmd {
                         Command::SetBitrate(br) => {
-                            pending_bitrate = Some(br);
+                            pending_bitrate = Some(sanitize_bitrate(br));
                         }
-                        Command::SetFps(fps) => {
-                            pending_fps = Some(fps);
-                            needs_restart = true;
-                        }
-                        Command::SetResolution(w, h) => {
-                            pending_resolution = Some((w, h));
-                            needs_restart = true;
-                        }
+                        // Invalid values are dropped here: a pipeline rebuilt
+                        // with them fails, and that would end `run`.
+                        Command::SetFps(fps) => match sanitize_fps(fps) {
+                            Some(fps) => {
+                                pending_fps = Some(fps);
+                                needs_restart = true;
+                            }
+                            None => warn!("ignoring SetFps({fps})"),
+                        },
+                        Command::SetResolution(w, h) => match sanitize_resolution(w, h) {
+                            Some(resolution) => {
+                                pending_resolution = Some(resolution);
+                                needs_restart = true;
+                            }
+                            None => warn!("ignoring SetResolution({w}, {h})"),
+                        },
                         Command::Stop => {
                             info!("Received stop command, shutting down GStreamer");
                             return pipeline
@@ -145,18 +199,23 @@ impl Sender {
             let mut cfg = self.config.lock().map_err(|e| {
                 std::io::Error::other(format!("could not lock gstreamer config: {e}"))
             })?;
+            // Restored if the pipeline does not start with the new settings.
+            let previous = cfg.clone();
 
             if let Some(br) = pending_bitrate {
                 cfg.bitrate = br;
-                if !needs_restart && let Some(enc) = pipeline.by_name("encoder") {
-                    if cfg.codec == Codec::H264 {
-                        let br = clamp_to_pspec(&enc, "bitrate", br);
-                        cfg.bitrate = br;
-                        enc.set_property("bitrate", br);
-                        info!("GStreamer x264 bitrate updated to {br} kbps");
-                    } else {
-                        info!("GStreamer AV1 CRF update based on bitrate");
-                    }
+                if cfg.codec == Codec::AV1 {
+                    // The AV1 encoder runs at a CRF derived from the bitrate
+                    // when the pipeline is built, so a new bitrate rebuilds
+                    // it; a burst of changes costs one rebuild, with the
+                    // latest bitrate.
+                    av1_rebuilds.request();
+                    info!("GStreamer AV1 bitrate changed to {br} kbps; rebuild pending");
+                } else if !needs_restart && let Some(enc) = pipeline.by_name("encoder") {
+                    let br = clamp_to_pspec(&enc, "bitrate", br);
+                    cfg.bitrate = br;
+                    enc.set_property("bitrate", br);
+                    info!("GStreamer x264 bitrate updated to {br} kbps");
                 }
             }
 
@@ -173,14 +232,26 @@ impl Sender {
 
             drop(cfg);
 
+            let now = std::time::Instant::now();
+            needs_restart |= av1_rebuilds.due(now);
             if needs_restart {
+                // Any rebuild reads the current settings, pending AV1
+                // bitrate included.
+                av1_rebuilds.rebuilt(now);
                 info!("Restarting GStreamer pipeline...");
                 set_pipeline_state(&pipeline, gst::State::Null)?;
-                pipeline = build()?;
-                bus = pipeline
-                    .bus()
-                    .ok_or_else(|| std::io::Error::other("replacement pipeline has no bus"))?;
-                set_pipeline_state(&pipeline, gst::State::Playing)?;
+                (pipeline, bus) = match start_pipeline(&mut build) {
+                    Ok(started) => started,
+                    Err(e) => {
+                        error!(
+                            "restart with the new settings failed ({e}); restoring the previous ones"
+                        );
+                        *self.config.lock().map_err(|e| {
+                            std::io::Error::other(format!("could not lock gstreamer config: {e}"))
+                        })? = previous;
+                        start_pipeline(&mut build)?
+                    }
+                };
                 info!("GStreamer pipeline restarted");
             }
         }
@@ -193,7 +264,8 @@ impl Sender {
         let cfg = self
             .config
             .lock()
-            .map_err(|e| std::io::Error::other(format!("could not lock gstreamer config: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("could not lock gstreamer config: {e}")))?
+            .sanitized();
 
         let sink = Self::build_sink(&cfg)?;
 
@@ -266,6 +338,55 @@ impl Sender {
             .downcast::<gst::Pipeline>()
             .map_err(|e| std::io::Error::other(format!("Not a pipeline: {e:?}")))
     }
+}
+
+/// Least time between two rebuilds for AV1 bitrate changes.
+const AV1_REBUILD_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Rate-limits the pipeline rebuilds AV1 bitrate changes cause: a change
+/// rebuilds at once if the last rebuild is at least
+/// [`AV1_REBUILD_MIN_INTERVAL`] old, otherwise once that much time has
+/// passed, with the latest bitrate.
+#[derive(Debug, Default)]
+struct RebuildLimiter {
+    pending: bool,
+    last: Option<std::time::Instant>,
+}
+
+impl RebuildLimiter {
+    fn request(&mut self) {
+        self.pending = true;
+    }
+
+    /// Whether a requested rebuild may run at `now`.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.pending
+            && self
+                .last
+                .is_none_or(|last| now.saturating_duration_since(last) >= AV1_REBUILD_MIN_INTERVAL)
+    }
+
+    /// Records a rebuild at `now`, which applied every pending change.
+    fn rebuilt(&mut self, now: std::time::Instant) {
+        self.pending = false;
+        self.last = Some(now);
+    }
+}
+
+/// Builds a replacement pipeline and sets it PLAYING. On failure the
+/// pipeline is set NULL again.
+fn start_pipeline(
+    build: &mut impl FnMut() -> std::io::Result<gst::Pipeline>,
+) -> std::io::Result<(gst::Pipeline, gst::Bus)> {
+    let pipeline = build()?;
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| std::io::Error::other("replacement pipeline has no bus"))?;
+    if let Err(e) = set_pipeline_state(&pipeline, gst::State::Playing) {
+        let _ = pipeline.set_state(gst::State::Null);
+        return Err(e);
+    }
+    Ok((pipeline, bus))
 }
 
 /// Clamps `value` into the range the element's `u32`/`i32` property allows, so

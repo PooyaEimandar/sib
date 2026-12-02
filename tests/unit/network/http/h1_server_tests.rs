@@ -1,5 +1,11 @@
 use super::*;
-use crate::network::http::session::{HService, Session};
+use crate::network::http::h1_session::MAX_KEPT_BUF_LEN;
+#[cfg(feature = "net-ws-server")]
+use crate::network::http::session::WsSession;
+use crate::network::http::{
+    h1_session::H1Session,
+    session::{BlockingSession, H1Streaming, HService, Session},
+};
 use bytes::Bytes;
 use std::io;
 
@@ -59,10 +65,19 @@ impl Write for FakeStream {
     }
 }
 
+/// The output of a future that never has to wait.
+fn ready<F: std::future::Future>(future: F) -> F::Output {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut cx) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("future had to wait"),
+    }
+}
+
 struct Routes;
 
-impl HService for Routes {
-    fn call<S: Session>(&self, session: &mut S) -> io::Result<()> {
+impl<'a> HService<H1Session<'a>> for Routes {
+    fn call(&self, session: &mut H1Session<'a>) -> io::Result<()> {
         match session.req_path().as_str() {
             "/large" => session
                 .status_code(http::StatusCode::OK)
@@ -73,7 +88,62 @@ impl HService for Routes {
                 session.header_str("X-Staged", "leak")?;
                 Ok(())
             }
-            "/raw" => session.write_all_eom(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nraw"),
+            "/status-digits" => session
+                .header_str("X-Kept", "1")?
+                .body(Bytes::from_static(b"made"))
+                .write_all_eom(b"201"),
+            "/bad-status" => {
+                let error = session
+                    .write_all_eom(b"HTTP/1.1 200 OK\r\n\r\n")
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                session.body(Bytes::from_static(b"ok")).eom()
+            }
+            "/inject" => {
+                for (name, value) in [
+                    ("Location", "/x\r\nSet-Cookie: s=evil"),
+                    ("X-Lf", "a\nb"),
+                    ("X-Nul", "a\0b"),
+                    ("Bad Name", "v"),
+                    ("X-Split:\r\nSet-Cookie", "v"),
+                    ("", "v"),
+                ] {
+                    let error = session.header_str(name, value).err().unwrap();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+                    let error = session.headers_str(&[(name, value)]).err().unwrap();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+                }
+                session
+                    .header_str("X-Tab", "a\tb")?
+                    .body(Bytes::from_static(b"ok"))
+                    .eom()
+            }
+            "/chunked-eom" => session
+                .header_str("Transfer-Encoding", "chunked")?
+                .body(Bytes::from_static(b"3\r\nabc\r\n0\r\n\r\n"))
+                .eom(),
+            "/body-async" => {
+                let mut parts = Vec::new();
+                let timeout = std::time::Duration::from_secs(1);
+                while let Some(part) = ready(session.req_body_async(timeout)) {
+                    parts.push(part?);
+                }
+                let rsp = format!(
+                    "{}:{}",
+                    parts.len(),
+                    String::from_utf8_lossy(&parts.concat())
+                );
+                session.body(Bytes::from(rsp)).eom()
+            }
+            "/host" => {
+                let host = format!("{:?}", session.req_host());
+                session.body(Bytes::from(host)).eom()
+            }
+            "/big-body" => session.body(Bytes::from(vec![b'x'; 1 << 20])).eom(),
+            "/upload" => {
+                let len = session.req_body(std::time::Duration::from_secs(1))?.len();
+                session.body(Bytes::from(len.to_string())).eom()
+            }
             "/short-stream" => {
                 session.header_str("Content-Length", "10")?;
                 session.start_h1_streaming()?;
@@ -132,6 +202,13 @@ impl HService for Routes {
             }
             #[cfg(feature = "net-ws-server")]
             "/ws" => session.ws_accept(),
+            #[cfg(feature = "net-ws-server")]
+            "/ws-len" => {
+                session.ws_accept()?;
+                let (_, payload, _) = session.ws_read()?;
+                let len = Bytes::from(payload.len().to_string());
+                session.ws_write(crate::network::http::ws::OpCode::Text, &len, true)
+            }
             _ => session
                 .status_code(http::StatusCode::OK)
                 .header_str("Content-Length", "2")?
@@ -180,23 +257,210 @@ fn write_failure_mid_response_closes_without_appending_a_500() {
 #[test]
 fn handler_returning_ok_without_a_response_gets_a_500_and_no_leaked_headers() {
     let mut stream = FakeStream::new(&pipelined("/forgot"));
-    assert!(exchange(&mut stream).is_err());
+    // The 500 is complete, so the connection closes cleanly (lingering) after it.
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
     let out = stream.output();
     assert!(out.starts_with("HTTP/1.1 500 "), "{out}");
+    assert!(out.ends_with("Connection: close\r\n\r\n"), "{out}");
     assert!(!out.contains("X-Staged"), "{out}");
     assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
 }
 
 #[test]
-fn queued_raw_response_is_written_before_the_next_response() {
-    let mut stream = FakeStream::new(&pipelined("/raw"));
-    exchange(&mut stream).unwrap();
+fn write_all_eom_sends_the_status_with_the_staged_response() {
+    let mut stream = FakeStream::new(&pipelined("/status-digits"));
+    assert!(matches!(exchange(&mut stream).unwrap(), Flow::Continue(_)));
     let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 201 Created\r\n"), "{out}");
+    assert!(out.contains("X-Kept: 1\r\n"), "{out}");
     assert!(
-        out.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nrawHTTP/1.1 200 OK\r\n"),
+        out.contains("Content-Length: 4\r\n\r\nmadeHTTP/1.1 200 OK\r\n"),
         "{out}"
     );
     assert!(out.ends_with("\r\n\r\nok"), "{out}");
+}
+
+#[test]
+fn write_all_eom_rejects_anything_but_status_digits() {
+    let mut stream = FakeStream::new(&pipelined("/bad-status"));
+    assert!(matches!(exchange(&mut stream).unwrap(), Flow::Continue(_)));
+    let out = stream.output();
+    assert_eq!(out.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{out}");
+}
+
+#[test]
+fn header_values_and_names_cannot_inject_header_lines() {
+    let mut stream = FakeStream::new(&pipelined("/inject"));
+    assert!(matches!(exchange(&mut stream).unwrap(), Flow::Continue(_)));
+    let out = stream.output();
+    assert!(!out.contains("Set-Cookie"), "{out}");
+    assert!(!out.contains("evil"), "{out}");
+    assert!(out.contains("X-Tab: a\tb\r\n"), "{out}");
+    assert_eq!(out.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{out}");
+}
+
+#[test]
+fn buffered_response_cannot_claim_transfer_encoding() {
+    let mut stream = FakeStream::new(&pipelined("/chunked-eom"));
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 500 "), "{out}");
+    assert!(!out.contains("abc"), "{out}");
+}
+
+#[test]
+fn req_body_async_yields_the_whole_body_once() {
+    let mut stream =
+        FakeStream::new(b"POST /body-async HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello");
+    exchange(&mut stream).unwrap();
+    let out = stream.output();
+    assert!(out.ends_with("\r\n\r\n1:hello"), "{out}");
+}
+
+#[test]
+fn host_must_be_single_valid_and_present_on_http11() {
+    for (head, why) in [
+        ("GET / HTTP/1.1\r\n", "missing"),
+        ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n", "duplicate"),
+        ("GET / HTTP/1.1\r\nHost: a@b\r\n", "userinfo"),
+        ("GET / HTTP/1.1\r\nHost: a/b\r\n", "path"),
+        ("GET / HTTP/1.1\r\nHost: a:99999\r\n", "port range"),
+        ("GET / HTTP/1.0\r\nHost: a b\r\n", "space"),
+    ] {
+        let input = format!("{head}\r\n");
+        let mut stream = FakeStream::new(input.as_bytes());
+        assert_eq!(exchange(&mut stream).unwrap(), Flow::Close, "{why}");
+        let out = stream.output();
+        assert!(out.starts_with("HTTP/1.1 400 "), "{why}: {out}");
+        assert!(out.ends_with("Connection: close\r\n\r\n"), "{why}: {out}");
+    }
+    // HTTP/1.0 may leave Host out, and an empty Host is valid.
+    for head in ["GET / HTTP/1.0\r\n", "GET / HTTP/1.1\r\nHost:\r\n"] {
+        let input = format!("{head}\r\n");
+        let mut stream = FakeStream::new(input.as_bytes());
+        exchange(&mut stream).unwrap();
+        assert!(stream.output().starts_with("HTTP/1.1 200 "), "{head:?}");
+    }
+}
+
+#[test]
+fn req_host_prefers_the_absolute_form_authority() {
+    for (target, host, expected) in [
+        (
+            "http://target.example:8080/host",
+            "other",
+            r#"Some(("target.example", Some(8080)))"#,
+        ),
+        (
+            "/host",
+            "header.example:81",
+            r#"Some(("header.example", Some(81)))"#,
+        ),
+        ("/host", "[::1]:443", r#"Some(("::1", Some(443)))"#),
+    ] {
+        let input =
+            request("GET", target, "HTTP/1.1", "").replace("Host: x", &format!("Host: {host}"));
+        let mut stream = FakeStream::new(input.as_bytes());
+        exchange(&mut stream).unwrap();
+        let out = stream.output();
+        assert!(
+            out.ends_with(&format!("\r\n\r\n{expected}")),
+            "{target}: {out}"
+        );
+    }
+}
+
+#[test]
+fn malformed_requests_get_an_answer_before_the_close() {
+    let many_headers: String = (0..40).map(|i| format!("X-{i}: v\r\n")).collect();
+    let long_head = format!(
+        "GET / HTTP/1.1\r\nHost: x\r\nX-Big: {}\r\n",
+        "a".repeat(70 * 1024)
+    );
+    for (input, status) in [
+        ("GARBAGE\r\n\r\n".to_owned(), "400 "),
+        (
+            "GET / HTTP/1.1\r\nHost: x\r\nBad Header: v\r\n\r\n".to_owned(),
+            "400 ",
+        ),
+        (
+            format!("GET / HTTP/1.1\r\nHost: x\r\n{many_headers}\r\n"),
+            "431 ",
+        ),
+        (long_head, "431 "),
+        (
+            "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_owned(),
+            "501 ",
+        ),
+    ] {
+        // An earlier pipelined request is still answered first.
+        let input = format!("GET /next HTTP/1.1\r\nHost: x\r\n\r\n{input}");
+        let mut stream = FakeStream::new(input.as_bytes());
+        assert_eq!(serve_all(&mut stream).unwrap(), Flow::Close, "{status}");
+        let out = stream.output();
+        assert!(out.starts_with("HTTP/1.1 200 "), "{status}: {out}");
+        assert!(out.contains(&format!("HTTP/1.1 {status}")), "{out}");
+        assert!(
+            out.ends_with("Connection: close\r\n\r\n"),
+            "{status}: {out}"
+        );
+    }
+}
+
+#[test]
+fn grown_buffers_are_released_between_requests() {
+    let peer = "127.0.0.1".parse().unwrap();
+    let mut conn = Conn::new(ConnLimits {
+        max_request_body_bytes: 2 << 20,
+        header_timeout: None,
+    });
+    let mut input = format!(
+        "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+        1 << 20
+    )
+    .into_bytes();
+    input.resize(input.len() + (1 << 20), b'b');
+    input.extend_from_slice(b"GET /big-body HTTP/1.1\r\nHost: x\r\n\r\n");
+    let mut stream = FakeStream::new(&input);
+    while stream.read_pos < stream.input.len() {
+        read_write(&mut stream, &peer, &mut conn, &Routes).unwrap();
+    }
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 200 "), "{}", &out[..200]);
+    assert!(
+        out.contains("\r\n\r\n1048576HTTP/1.1 200 "),
+        "{}",
+        &out[..200]
+    );
+    // Consumed bytes hide part of a buffer's allocation from `capacity`;
+    // reserving takes it back if it is still there, as the next request does.
+    conn.req_buf.reserve(BUF_LEN);
+    conn.rsp_buf.reserve(BUF_LEN);
+    assert!(
+        conn.req_buf.capacity() <= MAX_KEPT_BUF_LEN,
+        "{}",
+        conn.req_buf.capacity()
+    );
+    assert!(
+        conn.rsp_buf.capacity() <= MAX_KEPT_BUF_LEN,
+        "{}",
+        conn.rsp_buf.capacity()
+    );
+}
+
+/// Serve until the connection closes or every input byte was read.
+fn serve_all(stream: &mut FakeStream) -> io::Result<Flow> {
+    let peer = "127.0.0.1".parse().unwrap();
+    let mut conn = Conn::new(ConnLimits {
+        max_request_body_bytes: 1024,
+        header_timeout: None,
+    });
+    loop {
+        let flow = read_write(stream, &peer, &mut conn, &Routes)?;
+        if flow == Flow::Close || stream.read_pos == stream.input.len() {
+            return Ok(flow);
+        }
+    }
 }
 
 #[test]
@@ -252,8 +516,12 @@ fn content_length_must_be_plain_digits() {
         let request =
             format!("POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: {value}\r\n\r\nabcd");
         let mut stream = FakeStream::new(request.as_bytes());
-        assert!(exchange(&mut stream).is_err(), "{value:?} was accepted");
-        assert!(stream.output().is_empty(), "{value:?}: {}", stream.output());
+        assert_eq!(exchange(&mut stream).unwrap(), Flow::Close, "{value:?}");
+        let out = stream.output();
+        assert!(
+            out.starts_with("HTTP/1.1 400 "),
+            "{value:?} was accepted: {out}"
+        );
     }
     let mut stream =
         FakeStream::new(b"POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: \t4 \r\n\r\nabcd");
@@ -326,7 +594,7 @@ fn no_content_and_not_modified_carry_no_body_or_length() {
 #[test]
 fn body_length_must_match_a_staged_content_length() {
     let mut stream = FakeStream::new(&pipelined("/mismatch"));
-    assert!(exchange(&mut stream).is_err());
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
     let out = stream.output();
     assert!(out.starts_with("HTTP/1.1 500 "), "{out}");
     assert!(!out.contains("abc"), "{out}");
@@ -371,12 +639,13 @@ fn response_connection_close_ends_the_connection() {
 }
 
 #[test]
-fn raw_response_with_connection_close_ends_the_connection() {
+fn write_all_eom_with_connection_close_ends_the_connection() {
     struct Raw;
-    impl HService for Raw {
-        fn call<S: Session>(&self, session: &mut S) -> io::Result<()> {
+    impl<S: BlockingSession> HService<S> for Raw {
+        fn call(&self, session: &mut S) -> io::Result<()> {
             session
-                .write_all_eom(b"HTTP/1.1 200 OK\r\nconnection: Close\r\nContent-Length: 0\r\n\r\n")
+                .header_str("connection", "Close")?
+                .write_all_eom(b"200")
         }
     }
     let mut stream = FakeStream::new(&pipelined("/"));
@@ -389,7 +658,9 @@ fn raw_response_with_connection_close_ends_the_connection() {
         read_write(&mut stream, &peer, &mut conn, &Raw).unwrap(),
         Flow::Close
     );
-    assert_eq!(stream.output().matches("HTTP/1.1 ").count(), 1);
+    let out = stream.output();
+    assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
 }
 
 #[test]
@@ -519,5 +790,32 @@ Sec-WebSocket-Protocol: token-abc, chat\r\n",
     assert!(
         out.contains("\r\nSec-WebSocket-Protocol: token-abc\r\n\r\n"),
         "{out}"
+    );
+}
+
+#[cfg(feature = "net-ws-server")]
+#[test]
+fn ws_read_takes_frames_up_to_the_async_session_limit() {
+    let mut input = request(
+        "GET",
+        "/ws-len",
+        "HTTP/1.1",
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    )
+    .into_bytes();
+    // A masked binary frame of 100 000 bytes (mask key zero), over the old 32 KiB cap.
+    let len: u64 = 100_000;
+    input.extend_from_slice(&[0x82, 0x80 | 127]);
+    input.extend_from_slice(&len.to_be_bytes());
+    input.extend_from_slice(&[0; 4]);
+    input.resize(input.len() + len as usize, b'w');
+    let mut stream = FakeStream::new(&input);
+    assert_eq!(exchange(&mut stream).unwrap(), Flow::Close);
+    assert!(stream.output().starts_with("HTTP/1.1 101 "));
+    assert!(
+        stream.output.ends_with(b"\r\n\r\n\x81\x06100000"),
+        "{:?}",
+        stream.output()
     );
 }

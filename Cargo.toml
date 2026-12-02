@@ -32,7 +32,6 @@ exclude = [
 
 [lib]
 path = "src/lib.rs"
-crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
 async-trait = { version = "0.1.92", optional = true, default-features = false }
@@ -184,6 +183,61 @@ unwrap_used = "deny"
 expect_used = "deny"
 # The banned macros are listed in clippy.toml.
 disallowed_macros = "deny"
+
+# These used to be -D flags in .cargo/config.toml, which RUSTFLAGS (set by CI)
+# silently replaces. Declared here they apply to every build, CI included.
+# dead_code is left out: lib.rs allows it crate-wide because feature-gated
+# builds leave helpers unused.
+[lints.rust]
+absolute_paths_not_starting_with_crate = "deny"
+ambiguous_associated_items = "deny"
+anonymous_parameters = "deny"
+arithmetic_overflow = "deny"
+asm_sub_register = "deny"
+bad_asm_style = "deny"
+bare_trait_objects = "deny"
+bindings_with_variant_name = "deny"
+break_with_label_and_loop = "deny"
+clashing_extern_declarations = "deny"
+coherence_leak_check = "deny"
+conflicting_repr_hints = "deny"
+const_evaluatable_unchecked = "deny"
+const_item_mutation = "deny"
+deprecated = "deny"
+deprecated_in_future = "deny"
+deref_into_dyn_supertrait = "deny"
+deref_nullptr = "deny"
+ellipsis_inclusive_range_patterns = "deny"
+explicit_outlives_requirements = "deny"
+exported_private_dependencies = "deny"
+forbidden_lint_groups = "deny"
+function_item_references = "deny"
+ill_formed_attribute_input = "deny"
+incomplete_features = "deny"
+incomplete_include = "deny"
+ineffective_unstable_trait_impl = "deny"
+inline_no_sanitize = "deny"
+invalid_doc_attributes = "deny"
+invalid_type_param_default = "deny"
+invalid_value = "deny"
+irrefutable_let_patterns = "deny"
+keyword_idents = "deny"
+large_assignments = "deny"
+late_bound_lifetime_arguments = "deny"
+legacy_derive_helpers = "deny"
+macro_expanded_macro_exports_accessed_by_absolute_paths = "deny"
+macro_use_extern_crate = "deny"
+meta_variable_misuse = "deny"
+missing_abi = "deny"
+mutable_transmutes = "deny"
+named_asm_labels = "deny"
+non_shorthand_field_patterns = "deny"
+no_mangle_const_items = "deny"
+overlapping_range_endpoints = "deny"
+patterns_in_fns_without_body = "deny"
+pub_use_of_private_extern_crate = "deny"
+renamed_and_removed_lints = "deny"
+rust_2021_incompatible_or_patterns = "deny"
 
 [features]
 default = []

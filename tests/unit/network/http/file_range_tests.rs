@@ -10,6 +10,7 @@ use tokio::io::AsyncReadExt;
 struct Fixture {
     root: PathBuf,
     cache: FileCache,
+    content_disposition: &'static str,
 }
 
 impl Fixture {
@@ -55,6 +56,7 @@ impl Fixture {
         Self {
             root,
             cache: FileCache::new(),
+            content_disposition: "inline",
         }
     }
 }
@@ -150,7 +152,7 @@ async fn response_with_encodings(
         let path = fixture.root.join(file);
         let thresholds = (1, 64 * 1024); // Exercise on-the-fly fallback for plain.txt too.
         let streaming = (64 * 1024, 1024);
-        let options = ("inline", allow_ranges);
+        let options = (fixture.content_disposition, allow_ranges);
         match protocol {
             #[cfg(feature = "net-h1-server")]
             Protocol::H1Sync => {
@@ -632,6 +634,9 @@ mod etag_tests;
 
 #[path = "file_streaming_tests.rs"]
 mod streaming_tests;
+
+#[path = "file_hardening_tests.rs"]
+mod hardening_tests;
 
 #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))]
 #[path = "file_h2_io_tests.rs"]

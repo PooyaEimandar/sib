@@ -18,12 +18,23 @@
 //!
 //! Re-issue hint:
 //! - If remaining TTL <= ttl/3, `must_issue = true` (refresh cookie).
+//!
+//! Limitation: an identity is free to obtain. The signature proves the server
+//! issued an id, not who holds it, and a client that drops its cookie is given
+//! a new one. So an rlid tells apart cooperating clients behind one address
+//! (a NAT), but it does not bound an adversary, who can mint ids until a
+//! per-id limit no longer applies. `RateLimitedService` therefore rations new
+//! ids per IP bucket and charges every request to the IP bucket as well; use
+//! verified credentials for limits a client cannot reset.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -52,6 +63,9 @@ pub struct RlidSigner {
     previous: Vec<KeyRecord>,
     /// Reissue when remaining TTL <= ttl / reissue_divisor (default: 3)
     reissue_divisor: u32,
+    /// Rations fresh ids per IP bucket for every `RateLimitedService` built
+    /// from this signer; made on first use.
+    mint_limiter: OnceLock<Arc<crate::network::http::ratelimit::IpLimiter>>,
 }
 
 impl RlidSigner {
@@ -82,6 +96,7 @@ impl RlidSigner {
             current,
             previous,
             reissue_divisor: 3,
+            mint_limiter: OnceLock::new(),
         }
     }
 
@@ -95,7 +110,8 @@ impl RlidSigner {
     ///
     /// Returns a stable `id` and a `must_issue` flag indicating whether you should
     /// respond with a fresh `Set-Cookie` to the client. Fails only if the OS
-    /// random source does.
+    /// random source does. Minting is unmetered here: ration new ids per client
+    /// address yourself (see the module docs).
     pub fn verify_or_new(&self, token_opt: Option<&str>) -> std::io::Result<VerifyOutcome> {
         if let Some(token) = token_opt
             && let Some(ok) = self.verify_v1(token)
@@ -107,6 +123,20 @@ impl RlidSigner {
             id: self.gen_id()?,
             must_issue: true,
         })
+    }
+
+    /// The limiter, keyed by IP bucket, that rations fresh ids at
+    /// [`default_rlid_mint_quota`] for every `RateLimitedService` sharing this
+    /// signer, unless a service is given its own with
+    /// `RateLimitedService::with_rlid_mint_limiter`. Services are typically
+    /// built per connection, so a limiter per service would hand a client
+    /// that reconnects a fresh quota.
+    ///
+    /// [`default_rlid_mint_quota`]: crate::network::http::ratelimit::default_rlid_mint_quota
+    pub fn mint_limiter(&self) -> &Arc<crate::network::http::ratelimit::IpLimiter> {
+        use crate::network::http::ratelimit::{IpLimiter, default_rlid_mint_quota};
+        self.mint_limiter
+            .get_or_init(|| IpLimiter::shared(default_rlid_mint_quota()))
     }
 
     /// Verify an incoming cookie value without minting a replacement identity.

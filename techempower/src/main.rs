@@ -3,7 +3,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use sib::network::http::{
     server::{H1Config, HFactory},
-    session::{HService, Session},
+    session::{BlockingSession, HService},
 };
 
 #[global_allocator]
@@ -26,8 +26,8 @@ impl Default for JsonMessage<'_> {
 
 struct Server;
 
-impl HService for Server {
-    fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl<S: BlockingSession> HService<S> for Server {
+    fn call(&self, session: &mut S) -> std::io::Result<()> {
         match session.req_path_bytes() {
             b"/json" => {
                 let json = serde_json::to_vec(&JsonMessage::default())?;

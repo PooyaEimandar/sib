@@ -64,6 +64,7 @@ fn dropping_the_scope_wakes_and_ends_pending_futures() {
     );
 }
 
+#[cfg(feature = "net-h2-server")]
 #[test]
 fn idle_and_probe_follow_the_live_count() {
     let scope = ConnScope::new();

@@ -5,6 +5,13 @@ fn settings(brokers: String) -> KafkaSettings {
     KafkaSettings {
         brokers,
         auto_offset_reset: "earliest".into(),
+        // The mock coordinator waits a session timeout less 1 s before it
+        // rebalances a group whose last member left (a real broker empties
+        // the group at once), so a second `run`, which joins afresh after
+        // the first one left, would otherwise wait 44 s. The session must
+        // still outlast the mock's 3 s initial rebalance delay, during which
+        // a joining member sends no heartbeats.
+        session_timeout: Duration::from_secs(6),
         ..Default::default()
     }
 }
@@ -19,14 +26,23 @@ fn retry_settings(brokers: String, attempts: u32, backoff: Duration) -> KafkaSet
     }
 }
 
+/// The offset the group committed for partition 0 of `topic`. Asks for the
+/// partition by name: after `run` stops, the consumer has left the group and
+/// has no assignment.
+fn committed(consumer: &impl Consumer<KafkaConsumerContext>, topic: &str) -> Option<Offset> {
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition(topic, 0);
+    consumer
+        .committed_offsets(tpl, Duration::from_secs(5))
+        .ok()
+        .and_then(|tpl| tpl.find_partition(topic, 0).map(|p| p.offset()))
+}
+
 /// Wait until the group committed `offset` for partition 0 of `topic`.
 fn wait_for_commit(consumer: &impl Consumer<KafkaConsumerContext>, topic: &str, offset: i64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let committed = consumer
-            .committed(Duration::from_secs(5))
-            .ok()
-            .and_then(|tpl| tpl.find_partition(topic, 0).map(|p| p.offset()));
+        let committed = committed(consumer, topic);
         if committed == Some(Offset::Offset(offset)) {
             return;
         }
@@ -210,7 +226,10 @@ async fn poison_message_is_dead_lettered_and_committed() {
                     Ok(())
                 })
             },
-            |letter| dead.push(letter),
+            |letter| {
+                dead.push(letter);
+                std::future::ready(Ok(()))
+            },
         ),
     )
     .await
@@ -288,6 +307,7 @@ async fn other_partitions_flow_while_one_retries() {
             |_letter| {
                 seen.lock().unwrap().push(b"dead".to_vec());
                 cancel.cancel();
+                std::future::ready(Ok(()))
             },
         ),
     )
@@ -378,7 +398,10 @@ fn poison_message_is_dead_lettered_and_committed() {
                 }
                 Err("cannot handle".into())
             },
-            move |letter| dead_tx.send(letter).unwrap(),
+            move |letter| {
+                dead_tx.send(letter).unwrap();
+                Ok(())
+            },
         )
         .unwrap();
 
@@ -431,6 +454,7 @@ fn other_partitions_flow_while_one_retries() {
             move |_letter| {
                 dead_tx.send(b"dead".to_vec()).unwrap();
                 stop.cancel();
+                Ok(())
             },
         )
         .unwrap();
@@ -645,6 +669,9 @@ async fn stopping_gives_queued_messages_back() {
     .await
     .unwrap()
     .unwrap();
+    // Stopping left the group, so running again joins afresh rather than
+    // rejoining under the old member id.
+    assert!(has_left_group(&*consumer.consumer));
 
     // Running again gets the unhandled messages, in order.
     let cancel = CancellationToken::new();
@@ -750,6 +777,9 @@ fn stopping_gives_queued_messages_back() {
     stopped_rx
         .recv_timeout(Duration::from_secs(20))
         .expect("first run stopped");
+    // Stopping left the group, so running again joins afresh rather than
+    // rejoining under the old member id.
+    assert!(has_left_group(&*consumer.consumer));
 
     // Running again gets the unhandled messages, in order.
     let cancel = CancellationToken::new();
@@ -828,4 +858,622 @@ fn zero_backoff_retries_keep_polling() {
     stopped_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("stopped promptly");
+}
+
+/// Without a reachable broker, a cancelled run stops promptly (there is no
+/// group to leave), and the consumer runs again.
+#[cfg(feature = "rt-may")]
+#[test]
+fn stopping_without_a_broker_is_prompt_and_runs_again() {
+    let consumer = KafkaConsumer::new(unreachable_settings()).unwrap();
+    for round in 0..2 {
+        let cancel = CancellationToken::new();
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let guard = DropSignal(stopped_tx);
+        consumer
+            .run(
+                "nowhere",
+                Duration::from_millis(5),
+                cancel.clone(),
+                move |_| {
+                    let _keep = &guard;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(consumer.is_running());
+        std::thread::sleep(Duration::from_millis(200));
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        stopped_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("run stopped");
+        let took = cancelled_at.elapsed();
+        assert!(took < Duration::from_secs(2), "round {round} took {took:?}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while consumer.is_running() {
+            assert!(Instant::now() < deadline, "run still holds the consumer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(has_left_group(&*consumer.consumer));
+    }
+}
+
+/// A second `run` while the first is still running waits for it, bounded by
+/// `settings.timeout`, then gives up.
+#[cfg(feature = "rt-may")]
+#[test]
+fn a_second_concurrent_run_is_refused() {
+    let consumer = KafkaConsumer::new(KafkaSettings {
+        timeout: Duration::from_millis(100),
+        ..unreachable_settings()
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+    let guard = DropSignal(stopped_tx);
+    consumer
+        .run(
+            "nowhere",
+            Duration::from_millis(5),
+            cancel.clone(),
+            move |_| {
+                let _keep = &guard;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let started = Instant::now();
+    let error = consumer
+        .run(
+            "nowhere",
+            Duration::from_millis(5),
+            CancellationToken::new(),
+            |_| Ok(()),
+        )
+        .expect_err("refused");
+    assert!(error.to_string().contains("already running"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    cancel.cancel();
+    stopped_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("run stopped");
+}
+
+#[test]
+fn only_fatal_errors_stop_the_consumer() {
+    assert!(is_fatal_error(&KafkaError::MessageConsumptionFatal(
+        RDKafkaErrorCode::Fatal
+    )));
+    assert!(is_fatal_error(&KafkaError::MessageConsumption(
+        RDKafkaErrorCode::Fatal
+    )));
+    // librdkafka recovers from failed authentication and authorization (it
+    // reconnects, and credentials or ACLs may be fixed meanwhile): the
+    // consumer backs off instead of stopping.
+    for code in [
+        RDKafkaErrorCode::Authentication,
+        RDKafkaErrorCode::SaslAuthenticationFailed,
+        RDKafkaErrorCode::TopicAuthorizationFailed,
+        RDKafkaErrorCode::GroupAuthorizationFailed,
+        RDKafkaErrorCode::ClusterAuthorizationFailed,
+    ] {
+        let error = KafkaError::MessageConsumption(code);
+        assert!(!is_fatal_error(&error), "{code:?}");
+        assert!(is_auth_error(&error), "{code:?}");
+    }
+    for code in [
+        RDKafkaErrorCode::BrokerTransportFailure,
+        RDKafkaErrorCode::PartitionEOF,
+        RDKafkaErrorCode::UnknownTopicOrPartition,
+    ] {
+        let error = KafkaError::MessageConsumption(code);
+        assert!(!is_fatal_error(&error), "{code:?}");
+        assert!(!is_auth_error(&error), "{code:?}");
+    }
+}
+
+/// The first stop reason is kept.
+#[test]
+fn a_stopped_consumer_keeps_its_first_reason() {
+    let consumer: BaseConsumer<KafkaConsumerContext> =
+        create_consumer_client_config(&unreachable_settings())
+            .create_with_context(KafkaConsumerContext::default())
+            .unwrap();
+    assert_eq!(consumer.context().stop_error(), None);
+    consumer.context().stop("first".to_owned());
+    consumer.context().stop("later".to_owned());
+    assert_eq!(consumer.context().stop_error(), Some("first".to_owned()));
+}
+
+/// Settings for a broker that refuses connections, with a short leave timeout.
+fn unreachable_settings() -> KafkaSettings {
+    KafkaSettings {
+        timeout: Duration::from_millis(500),
+        ..settings("127.0.0.1:1".to_owned())
+    }
+}
+
+/// Poll until `cond` holds, for at most `wait`; returns whether it held.
+fn poll_until(
+    consumer: &BaseConsumer<KafkaConsumerContext>,
+    wait: Duration,
+    mut cond: impl FnMut(&BaseConsumer<KafkaConsumerContext>) -> bool,
+) -> bool {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if cond(consumer) {
+            return true;
+        }
+        let _ = consumer.poll(Duration::from_millis(10));
+    }
+    cond(consumer)
+}
+
+/// A consumer that never joined its group has nothing to leave.
+#[test]
+fn a_consumer_that_never_joined_has_left_its_group() {
+    let consumer: BaseConsumer<KafkaConsumerContext> =
+        create_consumer_client_config(&unreachable_settings())
+            .create_with_context(KafkaConsumerContext::default())
+            .unwrap();
+    consumer.subscribe(&["nowhere"]).unwrap();
+    let _ = consumer.poll(Duration::from_millis(100));
+    assert!(has_left_group(&consumer));
+    release_all(&consumer, &mut RetryQueues::default());
+    assert!(has_left_group(&consumer));
+}
+
+/// `release_all` drops the retry queues, resumes their partitions and
+/// unsubscribes; once polled, the consumer gives its partition back, commits
+/// what it stored and leaves the group.
+#[test]
+fn releasing_unsubscribes_commits_and_leaves_the_group() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("leave", 1, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    produce(&brokers, "leave", 0, &[b"a", b"b"]);
+    let consumer: BaseConsumer<KafkaConsumerContext> =
+        create_consumer_client_config(&KafkaSettings {
+            auto_commit_interval: Duration::from_secs(3600),
+            ..settings(brokers)
+        })
+        .create_with_context(KafkaConsumerContext::default())
+        .unwrap();
+    consumer.subscribe(&["leave"]).unwrap();
+    let a = next_message(&consumer, Duration::from_secs(20)).expect("first message");
+    assert!(!has_left_group(&consumer), "a member with a partition");
+    store_handled(&consumer, a.topic(), a.partition(), a.offset());
+    // "b" waits for a retry: its partition is paused.
+    let key = ("leave".to_owned(), 0);
+    let mut retries = RetryQueues::default();
+    retries.push(message(0, 1, b"b"));
+    set_paused(&consumer, &key, true);
+
+    release_all(&consumer, &mut retries);
+    assert!(!retries.has(&key));
+    assert!(
+        poll_until(&consumer, Duration::from_secs(10), has_left_group),
+        "consumer did not leave its group"
+    );
+    assert_eq!(member_id(consumer.client()), None);
+    // Leaving waited for the commit of the stored offset.
+    assert_eq!(committed(&consumer, "leave"), Some(Offset::Offset(1)));
+}
+
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_consumer_refuses_to_run() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("stopped", 1, 1).unwrap();
+    let consumer = KafkaAsyncConsumer::new(settings(cluster.bootstrap_servers())).unwrap();
+    assert_eq!(consumer.stop_error(), None);
+    consumer.consumer.context().stop("fatal".to_owned());
+    let result = consumer
+        .run("stopped", CancellationToken::new(), |_| {
+            std::future::ready(Ok(()))
+        })
+        .await;
+    let error = result.expect_err("refused");
+    assert!(error.contains("fatal"), "{error}");
+    assert_eq!(consumer.stop_error(), Some("fatal".to_owned()));
+}
+
+#[cfg(feature = "rt-may")]
+#[test]
+fn a_stopped_consumer_refuses_to_run() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("stopped", 1, 1).unwrap();
+    let consumer = KafkaConsumer::new(settings(cluster.bootstrap_servers())).unwrap();
+    assert_eq!(consumer.stop_error(), None);
+    consumer.consumer.context().stop("fatal".to_owned());
+    let error = consumer
+        .run(
+            "stopped",
+            Duration::from_millis(10),
+            CancellationToken::new(),
+            |_| Ok(()),
+        )
+        .expect_err("refused");
+    assert!(error.to_string().contains("fatal"), "{error}");
+    assert_eq!(consumer.stop_error(), Some("fatal".to_owned()));
+}
+
+#[test]
+fn tls_can_be_enabled_without_certificate_paths() {
+    let plain = base_client_config(&KafkaSettings::default());
+    assert_eq!(plain.get("security.protocol"), None);
+
+    let tls = base_client_config(&KafkaSettings {
+        tls: true,
+        ..Default::default()
+    });
+    assert_eq!(tls.get("security.protocol"), Some("ssl"));
+    assert_eq!(tls.get("enable.ssl.certificate.verification"), Some("true"));
+    assert_eq!(
+        tls.get("ssl.endpoint.identification.algorithm"),
+        Some("https")
+    );
+    #[cfg(not(windows))]
+    assert_eq!(tls.get("ssl.ca.location"), Some("probe"));
+
+    // A CA path still enables TLS on its own, and replaces the system CAs.
+    let ca = base_client_config(&KafkaSettings {
+        tls_ca: Some("/etc/kafka/ca.crt".into()),
+        ..Default::default()
+    });
+    assert_eq!(ca.get("security.protocol"), Some("ssl"));
+    assert_eq!(ca.get("ssl.ca.location"), Some("/etc/kafka/ca.crt"));
+}
+
+#[test]
+fn consumer_stores_handled_offsets_and_commits_them_in_the_background() {
+    let cc = create_consumer_client_config(&KafkaSettings {
+        auto_commit_interval: Duration::from_millis(250),
+        ..Default::default()
+    });
+    assert_eq!(cc.get("enable.auto.commit"), Some("true"));
+    assert_eq!(cc.get("enable.auto.offset.store"), Some("false"));
+    assert_eq!(cc.get("auto.commit.interval.ms"), Some("250"));
+    assert_eq!(cc.get("session.timeout.ms"), Some("45000"));
+    assert_eq!(cc.get("heartbeat.interval.ms"), Some("3000"));
+    assert_eq!(cc.get("max.poll.interval.ms"), Some("300000"));
+    // librdkafka refuses a session longer than the poll interval.
+    let long = create_consumer_client_config(&KafkaSettings {
+        session_timeout: Duration::from_secs(600),
+        ..Default::default()
+    });
+    assert_eq!(long.get("session.timeout.ms"), Some("600000"));
+    assert_eq!(long.get("max.poll.interval.ms"), Some("600000"));
+    let short = create_consumer_client_config(&KafkaSettings {
+        session_timeout: Duration::from_secs(2),
+        ..Default::default()
+    });
+    assert_eq!(short.get("session.timeout.ms"), Some("2000"));
+    assert_eq!(short.get("heartbeat.interval.ms"), Some("666"));
+}
+
+#[test]
+fn a_failed_dead_letter_keeps_the_message_queued_for_another_try() {
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        backoff: Duration::from_millis(100),
+        backoff_max: Duration::from_millis(400),
+    };
+    let key = ("topic".to_owned(), 0);
+    let now = Instant::now();
+    let mut retries = RetryQueues::default();
+    retries.push(message(0, 7, b"poison"));
+    retries.push(message(0, 8, b"next"));
+    for _ in 0..2 {
+        assert!(matches!(
+            retries.settle(&key, Err("boom".into()), &policy, now),
+            Settled::Wait
+        ));
+    }
+    let mut settled = retries.settle(&key, Err("boom".into()), &policy, now);
+    assert_eq!(settled.take_dead_letter().map(|d| d.offset), Some(7));
+    let Settled::Commit(msg, None) = settled else {
+        panic!("expected a commit");
+    };
+
+    // The dead letter was not delivered: the message goes back to the head,
+    // and its next failure gives up on it again.
+    retries.requeue(msg, &policy, now);
+    assert_eq!(retries.head_payload(&key).as_deref(), Some(&b"poison"[..]));
+    assert_eq!(retries.next_due(now), None);
+    assert_eq!(retries.next_wake(), Some(now + Duration::from_millis(400)));
+    let later = now + Duration::from_millis(400);
+    let mut settled = retries.settle(&key, Err("still".into()), &policy, later);
+    assert_eq!(settled.take_dead_letter().map(|d| d.offset), Some(7));
+    assert!(!retries.finish_if_drained(&key));
+    assert_eq!(retries.head_payload(&key).as_deref(), Some(&b"next"[..]));
+}
+
+/// A dead letter that fails is not committed past: the message is retried and
+/// dead-lettered again, and only then committed.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_dead_letter_is_retried_before_commit() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("dlq", 1, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    produce(&brokers, "dlq", 0, &[b"poison", b"next"]);
+    let cfg = retry_settings(brokers, 1, Duration::from_millis(20));
+    let consumer = KafkaAsyncConsumer::new(cfg).unwrap();
+    let cancel = CancellationToken::new();
+    let mut seen = Vec::new();
+    let mut letters = 0u32;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        consumer.run_with_dead_letter(
+            "dlq",
+            cancel.clone(),
+            |payload| {
+                seen.push(payload.clone());
+                if payload == b"next" {
+                    cancel.cancel();
+                    return std::future::ready(Ok(()));
+                }
+                std::future::ready(Err("cannot handle".to_owned()))
+            },
+            |letter| {
+                assert_eq!(letter.offset, 0);
+                letters += 1;
+                std::future::ready(if letters == 1 {
+                    Err("dead-letter topic unavailable".to_owned())
+                } else {
+                    Ok(())
+                })
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(letters, 2);
+    let poison = b"poison".to_vec();
+    assert_eq!(seen, vec![poison.clone(), poison, b"next".to_vec()]);
+    wait_for_commit(&*consumer.consumer, "dlq", 2);
+}
+
+/// Cancelling while a fresh message is being handled neither commits nor skips
+/// it: the next `run` gets it.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_handler_does_not_skip_its_message() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("cancel", 1, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    produce(&brokers, "cancel", 0, &[b"first", b"second"]);
+    let consumer = KafkaAsyncConsumer::new(settings(brokers)).unwrap();
+
+    // The handler of the first message never finishes: cancel during it.
+    let cancel = CancellationToken::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        consumer.run("cancel", cancel.clone(), |_payload| {
+            cancel.cancel();
+            std::future::pending::<Result<(), String>>()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ne!(
+        committed(&*consumer.consumer, "cancel"),
+        Some(Offset::Offset(1))
+    );
+
+    let cancel = CancellationToken::new();
+    let mut seen = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        consumer.run("cancel", cancel.clone(), |payload| {
+            seen.push(payload.clone());
+            if payload == b"second" {
+                cancel.cancel();
+            }
+            std::future::ready(Ok(()))
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(seen, vec![b"first".to_vec(), b"second".to_vec()]);
+}
+
+/// Without a reachable broker, stopping returns promptly (there is no group
+/// to leave), and the consumer runs again.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_without_a_broker_is_prompt_and_runs_again() {
+    let consumer = KafkaAsyncConsumer::new(unreachable_settings()).unwrap();
+    for round in 0..2 {
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            consumer.run("nowhere", cancel, |_| std::future::ready(Ok(()))),
+        )
+        .await
+        .expect("run returned")
+        .unwrap();
+        let took = started.elapsed();
+        // 200 ms until cancel, then at most the 500 ms leave timeout.
+        assert!(took < Duration::from_secs(2), "round {round} took {took:?}");
+        assert!(has_left_group(&*consumer.consumer));
+    }
+}
+
+/// When the broker goes away before the consumer could leave, stopping gives
+/// up after `settings.timeout` rather than waiting for it.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_the_group_is_bounded_by_the_timeout() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("gone", 1, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    produce(&brokers, "gone", 0, &[b"a"]);
+    let consumer = KafkaAsyncConsumer::new(KafkaSettings {
+        timeout: Duration::from_secs(1),
+        auto_commit_interval: Duration::from_secs(3600),
+        ..settings(brokers)
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (handled_tx, handled_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut handled_tx = Some(handled_tx);
+    let run = tokio::time::timeout(
+        Duration::from_secs(20),
+        consumer.run("gone", cancel.clone(), |_| {
+            if let Some(tx) = handled_tx.take() {
+                let _ = tx.send(());
+            }
+            std::future::ready(Ok(()))
+        }),
+    );
+    let stop = async {
+        handled_rx.await.unwrap();
+        // Let `run` store the handled offset: leaving then has an offset to
+        // commit, which cannot be sent with the broker down.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cluster.broker_down(1).unwrap();
+        cancel.cancel();
+        Instant::now()
+    };
+    let (result, cancelled_at) = tokio::join!(run, stop);
+    result.expect("run returned").unwrap();
+    let took = cancelled_at.elapsed();
+    assert!(took < Duration::from_secs(3), "stopping took {took:?}");
+    // Let the consumer close cleanly before the cluster goes away.
+    cluster.broker_up(1).unwrap();
+}
+
+/// Two runs never share a consumer: the second is refused while the first is
+/// still running.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_concurrent_run_is_refused() {
+    let consumer = KafkaAsyncConsumer::new(unreachable_settings()).unwrap();
+    let cancel = CancellationToken::new();
+    // Both runs share this task, so neither future has to be `Send`.
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        consumer.run("nowhere", cancel.clone(), |_| std::future::ready(Ok(()))),
+    );
+    let second = async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !consumer.consumer.context().running.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "first run did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let refused = consumer
+            .run("nowhere", CancellationToken::new(), |_| {
+                std::future::ready(Ok(()))
+            })
+            .await;
+        cancel.cancel();
+        refused
+    };
+    let (first, second) = tokio::join!(first, second);
+    first.expect("first run returned").unwrap();
+    let error = second.expect_err("refused");
+    assert!(error.contains("already running"), "{error}");
+    assert!(!consumer.consumer.context().running.load(Ordering::Acquire));
+}
+
+/// Stopping commits the handled offsets at once, not at the next interval.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_commits_handled_offsets_at_once() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("final", 1, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    produce(&brokers, "final", 0, &[b"a", b"b"]);
+    let cfg = KafkaSettings {
+        auto_commit_interval: Duration::from_secs(3600),
+        ..settings(brokers)
+    };
+    let consumer = KafkaAsyncConsumer::new(cfg).unwrap();
+    let cancel = CancellationToken::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        consumer.run("final", cancel.clone(), |payload| {
+            if payload == b"b" {
+                cancel.cancel();
+            }
+            std::future::ready(Ok(()))
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(has_left_group(&*consumer.consumer));
+    assert_eq!(
+        committed(&*consumer.consumer, "final"),
+        Some(Offset::Offset(2))
+    );
+}
+
+/// `flush` and `topic_ready` wait on a blocking thread and still work.
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-glommio"),
+    not(feature = "rt-may")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_flush_and_topic_ready_run_off_the_executor() {
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("ready", 1, 1).unwrap();
+    let cfg = settings(cluster.bootstrap_servers());
+    let producer = KafkaAsyncProducer::new(cfg.clone()).unwrap();
+    producer
+        .topic_ready("ready", Duration::from_secs(5))
+        .await
+        .unwrap();
+    // A message that is only enqueued is delivered by the flush.
+    let pending = producer
+        .producer
+        .send_result(FutureRecord::to("ready").key("k").payload(&b"x"[..]))
+        .map_err(|(e, _)| e)
+        .unwrap();
+    producer.flush().await.unwrap();
+    pending.await.unwrap().unwrap();
+    let consumer = KafkaAsyncConsumer::new(cfg).unwrap();
+    consumer
+        .topic_ready("ready", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        consumer
+            .topic_ready("missing", Duration::from_millis(500))
+            .await
+            .is_err()
+    );
 }

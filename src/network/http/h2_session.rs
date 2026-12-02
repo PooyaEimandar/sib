@@ -1,15 +1,22 @@
-use crate::network::http::session::Session;
+use crate::network::http::session::{H2Streaming, Session};
 use bytes::Bytes;
 use h2::{RecvStream, SendStream, server::SendResponse};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
-use std::{net::IpAddr, str::FromStr, time::Duration};
+use std::{
+    net::IpAddr,
+    str::FromStr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
+/// One request stream on the HTTP/2 server (`start_h2_tls`, `serve_h2_tls`).
 pub struct H2Session {
     peer_addr: IpAddr,
     req: http::Request<RecvStream>,
     req_body_max_bytes: usize,
     req_body_read: usize,
-    res: SendResponse<Bytes>,
+    // Shared with the reset watch in `serve`, which runs beside the handler.
+    res: Arc<Mutex<Responder>>,
     res_status: StatusCode,
     resp_headers: HeaderMap,
     resp_body: Bytes,
@@ -86,12 +93,68 @@ async fn next_send_capacity(
     }
 }
 
+/// The stream's response handle, and whether the handler sent its head.
+struct Responder {
+    handle: SendResponse<Bytes>,
+    head_sent: bool,
+}
+
+impl Responder {
+    fn send_response(
+        &mut self,
+        rsp: http::Response<()>,
+        end_of_stream: bool,
+    ) -> Result<SendStream<Bytes>, h2::Error> {
+        // From the first attempt on, the reset watch stands down.
+        self.head_sent = true;
+        self.handle.send_response(rsp, end_of_stream)
+    }
+}
+
+fn lock_response(res: &Mutex<Responder>) -> MutexGuard<'_, Responder> {
+    // Held for one h2 call at a time, never across an await. A poisoned lock
+    // still guards a usable handle.
+    res.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Resolves once the peer resets the stream (or the connection fails) before
+/// the response head is sent. Once the head is sent it never resolves, and it
+/// stops polling h2, so a reset after a complete response (`send_response(..,
+/// true)` leaves h2 still watching for one) does not cancel work the handler
+/// does after it, such as a commit; the handler's own sends notice a reset.
+async fn reset_by_peer(res: Arc<Mutex<Responder>>) {
+    use std::task::Poll;
+
+    futures_lite::future::poll_fn(|cx| {
+        let mut res = lock_response(&res);
+        if res.head_sent {
+            return Poll::Pending;
+        }
+        match res.handle.poll_reset(cx) {
+            Poll::Ready(Ok(reason)) => {
+                tracing::debug!("h2 stream reset by peer: {reason:?}");
+                Poll::Ready(())
+            }
+            Poll::Ready(Err(e)) if e.is_io() || e.is_go_away() || e.is_reset() => Poll::Ready(()),
+            // A user error: h2 saw the head go out.
+            Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Longest glommio timer: about 30 years, as good as no limit. A longer
+/// one, such as `Duration::MAX`, would overflow an `Instant`.
+#[cfg(all(target_os = "linux", feature = "rt-glommio"))]
+const MAX_TIMER: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+
 /// `fut`, or `None` once `limit` has passed.
 async fn within<F: std::future::Future>(limit: Duration, fut: F) -> Option<F::Output> {
     let expired = async {
         cfg_if::cfg_if! {
             if #[cfg(all(target_os = "linux", feature = "rt-glommio"))] {
-                glommio::timer::Timer::new(limit).await;
+                glommio::timer::Timer::new(limit.min(MAX_TIMER)).await;
             } else {
                 tokio::time::sleep(limit).await;
             }
@@ -112,7 +175,10 @@ impl H2Session {
             req,
             req_body_max_bytes: crate::network::http::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
             req_body_read: 0,
-            res,
+            res: Arc::new(Mutex::new(Responder {
+                handle: res,
+                head_sent: false,
+            })),
             res_status: StatusCode::OK,
             resp_headers: HeaderMap::new(),
             resp_body: Bytes::new(),
@@ -133,12 +199,23 @@ impl H2Session {
         self
     }
 
+    fn res(&self) -> MutexGuard<'_, Responder> {
+        lock_response(&self.res)
+    }
+
     /// Run `service` on this stream. A declared body over the limit gets a 413
     /// without calling the service, as does a handler that fails with
     /// [`RequestBodyTooLarge`] before it starts its response.
     ///
+    /// If the peer resets the stream before the response head is sent, the
+    /// handler is dropped at once: h2 frees the stream's concurrency slot on
+    /// RST_STREAM, so a handler left running would let a HEADERS + RST_STREAM
+    /// loop pile up work without limit ("Rapid Reset"). After the head is sent,
+    /// a reset no longer drops the handler, which may still have work to do
+    /// once its response is out; its own sends fail once the stream is reset.
+    ///
     /// [`RequestBodyTooLarge`]: crate::network::http::session::RequestBodyTooLarge
-    pub(crate) async fn serve<T: crate::network::http::session::HAsyncService>(
+    pub(crate) async fn serve<T: crate::network::http::session::HAsyncService<Self>>(
         mut self,
         service: &T,
     ) {
@@ -151,12 +228,23 @@ impl H2Session {
             self.send_payload_too_large();
             return;
         }
-        if let Err(e) = service.call(&mut self).await {
-            if RequestBodyTooLarge::is(&e) && !self.response_started {
-                self.send_payload_too_large();
-            } else {
-                tracing::error!("h2 service error: {e}");
+        let reset = reset_by_peer(Arc::clone(&self.res));
+        let call = async { Some(service.call(&mut self).await) };
+        let outcome = futures_lite::future::or(call, async {
+            reset.await;
+            None
+        })
+        .await;
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                if RequestBodyTooLarge::is(&e) && !self.response_started {
+                    self.send_payload_too_large();
+                } else {
+                    tracing::error!("h2 service error: {e}");
+                }
             }
+            None => tracing::debug!("h2 stream reset before its response; handler dropped"),
         }
     }
 
@@ -179,7 +267,7 @@ impl H2Session {
         rsp.headers_mut()
             .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         self.response_started = true;
-        if let Err(e) = self.res.send_response(rsp, true) {
+        if let Err(e) = self.res().send_response(rsp, true) {
             tracing::debug!("h2 413 not sent: {e}");
         }
     }
@@ -249,13 +337,6 @@ impl Session for H2Session {
     }
 
     #[inline]
-    fn req_body(&mut self, _timeout: Duration) -> std::io::Result<&[u8]> {
-        Err(std::io::Error::other(
-            "req_body_h1 is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
     async fn req_body_async(&mut self, timeout: Duration) -> Option<std::io::Result<Bytes>> {
         use crate::network::http::session::RequestBodyTooLarge;
         use futures_lite::future::race;
@@ -289,7 +370,7 @@ impl Session for H2Session {
         cfg_if::cfg_if! {
             if #[cfg(all(target_os = "linux", feature = "rt-glommio"))] {
                 let timeout_fut = async {
-                    glommio::timer::Timer::new(timeout).await;
+                    glommio::timer::Timer::new(timeout.min(MAX_TIMER)).await;
                     Some(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "req_body_h2 timed out",
@@ -309,98 +390,6 @@ impl Session for H2Session {
                 compile_error!("Either feature `rt-glommio` or `rt-tokio` must be enabled to use h2 server.");
             }
         }
-    }
-
-    #[inline]
-    fn start_h1_streaming(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h1_streaming is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
-    async fn start_h1_streaming_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h1_streaming_async is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
-    fn start_h2_streaming(&mut self) -> std::io::Result<H2Stream> {
-        let mut builder = http::Response::builder().status(self.res_status);
-        {
-            let h = builder.headers_mut().ok_or_else(|| {
-                std::io::Error::other("failed to get mutable headers from response builder")
-            })?;
-            h.extend(self.resp_headers.drain());
-        }
-
-        let resp = builder
-            .body(())
-            .map_err(|e| std::io::Error::other(format!("failed to build body response: {e}")))?;
-
-        self.response_started = true;
-        let send = self
-            .res
-            .send_response(resp, false)
-            .map_err(|e| std::io::Error::other(format!("failed to send frame headers: {e}")))?;
-
-        self.res_status = StatusCode::OK;
-        self.resp_body = Bytes::new();
-
-        Ok(H2Stream {
-            stream: send,
-            send_timeout: self.send_timeout,
-        })
-    }
-
-    #[inline]
-    async fn start_h3_streaming(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h3_streaming is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
-    fn send_h1_data(&mut self, _chunk: &[u8], _end_stream: bool) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h1_data is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
-    async fn send_h1_data_async(&mut self, _data: &[u8], _last: bool) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h1_data_async is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
-    async fn send_h3_data(
-        &mut self,
-        _chunk: bytes::Bytes,
-        _end_stream: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h3_data is not supported in H2Session",
-        ))
-    }
-
-    #[inline]
-    fn write_all_eom(&mut self, status: &[u8]) -> std::io::Result<()> {
-        self.status_code(
-            StatusCode::from_str(std::str::from_utf8(status).map_err(|e| {
-                std::io::Error::other(format!("invalid utf8 status code {}: {}", status.len(), e))
-            })?)
-            .map_err(|e| {
-                std::io::Error::other(format!(
-                    "invalid status code {}: {}",
-                    std::str::from_utf8(status).unwrap_or("<invalid utf8>"),
-                    e
-                ))
-            })?,
-        );
-        self.eom()
     }
 
     #[inline]
@@ -456,45 +445,6 @@ impl Session for H2Session {
     }
 
     #[inline]
-    fn eom(&mut self) -> std::io::Result<()> {
-        let mut builder = http::Response::builder().status(self.res_status);
-        {
-            let header_map = builder.headers_mut().ok_or_else(|| {
-                std::io::Error::other("failed to get mutable headers from response builder")
-            })?;
-            header_map.extend(self.resp_headers.drain());
-
-            if !header_map.contains_key(http::header::CONTENT_LENGTH) {
-                let len = self.resp_body.len();
-                header_map.insert(
-                    http::header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&len.to_string()).map_err(|e| {
-                        std::io::Error::other(format!("invalid content-length {}: {}", len, e))
-                    })?,
-                );
-            }
-        }
-
-        let resp = builder
-            .body(())
-            .map_err(|e| std::io::Error::other(format!("build resp: {e}")))?;
-
-        self.response_started = true;
-        let mut send = self
-            .res
-            .send_response(resp, false)
-            .map_err(|e| std::io::Error::other(format!("send headers: {e}")))?;
-
-        send.send_data(std::mem::take(&mut self.resp_body), true)
-            .map_err(|e| std::io::Error::other(format!("send body: {e}")))?;
-
-        self.res_status = StatusCode::OK;
-        self.resp_body = Bytes::new();
-
-        Ok(())
-    }
-
-    #[inline]
     async fn eom_async(&mut self) -> std::io::Result<()> {
         use std::io;
 
@@ -514,7 +464,7 @@ impl Session for H2Session {
 
         self.response_started = true;
         let mut send = self
-            .res
+            .res()
             .send_response(resp, end_on_headers)
             .map_err(|e| io::Error::other(format!("send headers: {e}")))?;
 
@@ -549,85 +499,98 @@ impl Session for H2Session {
         self.res_status = StatusCode::OK;
         Ok(())
     }
+}
 
-    /// "is_ws is not supported in H2Session, use H1SessionAsync::is_ws instead",
-    #[cfg(feature = "net-ws-server")]
+impl H2Streaming for H2Session {
     #[inline]
-    fn is_ws(&self) -> bool {
-        false
-    }
+    fn start_h2_streaming(&mut self) -> std::io::Result<H2Stream> {
+        let mut builder = http::Response::builder().status(self.res_status);
+        {
+            let h = builder.headers_mut().ok_or_else(|| {
+                std::io::Error::other("failed to get mutable headers from response builder")
+            })?;
+            h.extend(self.resp_headers.drain());
+        }
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
+        let resp = builder
+            .body(())
+            .map_err(|e| std::io::Error::other(format!("failed to build body response: {e}")))?;
+
+        self.response_started = true;
+        let send = self
+            .res()
+            .send_response(resp, false)
+            .map_err(|e| std::io::Error::other(format!("failed to send frame headers: {e}")))?;
+
+        self.res_status = StatusCode::OK;
+        self.resp_body = Bytes::new();
+
+        Ok(H2Stream {
+            stream: send,
+            send_timeout: self.send_timeout,
+        })
+    }
+}
+
+impl H2Session {
+    /// Set the status from its three ASCII digits (`b"404"`), then end the
+    /// response as [`eom`](Self::eom) does.
     #[inline]
-    fn ws_accept(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_accept is not supported in H2Session, use H1SessionAsync::ws_accept instead",
-        ))
+    pub fn write_all_eom(&mut self, status: &[u8]) -> std::io::Result<()> {
+        self.status_code(
+            StatusCode::from_str(std::str::from_utf8(status).map_err(|e| {
+                std::io::Error::other(format!("invalid utf8 status code {}: {}", status.len(), e))
+            })?)
+            .map_err(|e| {
+                std::io::Error::other(format!(
+                    "invalid status code {}: {}",
+                    std::str::from_utf8(status).unwrap_or("<invalid utf8>"),
+                    e
+                ))
+            })?,
+        );
+        self.eom()
     }
 
-    #[cfg(feature = "net-ws-server")]
+    /// Send the staged status, headers and body, and end the response, without
+    /// waiting: the whole body is queued at once, whatever the peer's
+    /// flow-control window. [`Session::eom_async`] sends it as the window allows.
     #[inline]
-    async fn ws_accept_async(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_accept_async is not supported in H2Session, use H1SessionAsync::ws_accept_async instead",
-        ))
-    }
+    pub fn eom(&mut self) -> std::io::Result<()> {
+        let mut builder = http::Response::builder().status(self.res_status);
+        {
+            let header_map = builder.headers_mut().ok_or_else(|| {
+                std::io::Error::other("failed to get mutable headers from response builder")
+            })?;
+            header_map.extend(self.resp_headers.drain());
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_read(
-        &mut self,
-    ) -> std::io::Result<(crate::network::http::ws::OpCode, bytes::Bytes, bool)> {
-        Err(std::io::Error::other(
-            "ws_read is not supported in H2Session, use H1SessionAsync::ws_read_async instead",
-        ))
-    }
+            if !header_map.contains_key(http::header::CONTENT_LENGTH) {
+                let len = self.resp_body.len();
+                header_map.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&len.to_string()).map_err(|e| {
+                        std::io::Error::other(format!("invalid content-length {}: {}", len, e))
+                    })?,
+                );
+            }
+        }
 
-    #[cfg(feature = "net-ws-server")]
-    async fn ws_read_async(
-        &mut self,
-    ) -> std::io::Result<(crate::network::http::ws::OpCode, Bytes, bool)> {
-        Err(std::io::Error::other(
-            "ws_read_async is not supported in H2Session, use H1SessionAsync::ws_read_async instead",
-        ))
-    }
+        let resp = builder
+            .body(())
+            .map_err(|e| std::io::Error::other(format!("build resp: {e}")))?;
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_write(
-        &mut self,
-        _op: crate::network::http::ws::OpCode,
-        _payload: &bytes::Bytes,
-        _fin: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_write is not supported in H2Session, use H1SessionAsync::ws_write_async instead",
-        ))
-    }
+        self.response_started = true;
+        let mut send = self
+            .res()
+            .send_response(resp, false)
+            .map_err(|e| std::io::Error::other(format!("send headers: {e}")))?;
 
-    #[cfg(feature = "net-ws-server")]
-    async fn ws_write_async(
-        &mut self,
-        _op: crate::network::http::ws::OpCode,
-        _payload: Bytes,
-        _fin: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_write_async is not supported in H2Session, use H1SessionAsync::ws_write_async instead",
-        ))
-    }
+        send.send_data(std::mem::take(&mut self.resp_body), true)
+            .map_err(|e| std::io::Error::other(format!("send body: {e}")))?;
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    fn ws_close(&mut self, _reason: Option<&bytes::Bytes>) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_close is not supported in H2Session, use H1SessionAsync::ws_close_async instead",
-        ))
-    }
+        self.res_status = StatusCode::OK;
+        self.resp_body = Bytes::new();
 
-    #[cfg(feature = "net-ws-server")]
-    async fn ws_close_async(&mut self, _reason: Option<Bytes>) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_close_async is not supported in H2Session, use H1SessionAsync::ws_close_async instead",
-        ))
+        Ok(())
     }
 }

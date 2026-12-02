@@ -1,4 +1,4 @@
-use crate::network::http::session::Session;
+use crate::network::http::session::{BlockingSession, H1Streaming, H1StreamingAsync, Session};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use std::net::IpAddr;
@@ -19,8 +19,15 @@ enum StreamBody {
     Empty,
 }
 
-/// Async HTTP/1.x session
-pub struct H1SessionAsync<'a, S> {
+/// The connection an [`H1SessionAsync`] reads from and writes to, whatever
+/// its transport (plain TCP, TLS, or a test stream).
+pub(crate) trait AsyncIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> AsyncIo for T {}
+
+/// One request on the HTTP/1.1 side of the HTTP/2 server (`start_h2_tls`,
+/// `serve_h2_tls`, `serve_http1`).
+pub struct H1SessionAsync<'a> {
     peer: IpAddr,
 
     // request
@@ -50,7 +57,7 @@ pub struct H1SessionAsync<'a, S> {
     h1_stream_body: StreamBody,
 
     // underlying transport
-    stream: &'a mut S,
+    stream: &'a mut dyn AsyncIo,
 
     #[cfg(feature = "net-ws-server")]
     ws_scratch: bytes::BytesMut,
@@ -63,9 +70,9 @@ pub struct H1SessionAsync<'a, S> {
     is_ws: bool,
 }
 
-impl<'a, S> H1SessionAsync<'a, S> {
+impl<'a> H1SessionAsync<'a> {
     #[allow(unused_variables)]
-    pub fn new(
+    pub fn new<S>(
         peer: IpAddr,
         stream: &'a mut S,
         method_version: (Method, Version),
@@ -73,7 +80,10 @@ impl<'a, S> H1SessionAsync<'a, S> {
         req: (HeaderMap, Bytes),
         keep_alive: bool,
         is_ws: bool,
-    ) -> Self {
+    ) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         Self {
             peer,
             stream,
@@ -149,10 +159,7 @@ impl<'a, S> H1SessionAsync<'a, S> {
         self.h1_streaming_remaining = None;
     }
 
-    fn write_blocking(&mut self, data: &[u8]) -> std::io::Result<()>
-    where
-        S: tokio::io::AsyncWrite + Unpin,
-    {
+    fn write_blocking(&mut self, data: &[u8]) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
 
         let handle = tokio::runtime::Handle::try_current()
@@ -193,24 +200,7 @@ impl<'a, S> H1SessionAsync<'a, S> {
             return Ok(());
         }
 
-        let mut length = None;
-        for value in self.rsp_headers.get_all(header::CONTENT_LENGTH) {
-            let value = value.to_str().map_err(std::io::Error::other)?.trim();
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "invalid Content-Length",
-                ));
-            }
-            let parsed = value.parse::<u64>().map_err(std::io::Error::other)?;
-            if length.is_some_and(|previous| previous != parsed) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "conflicting Content-Length headers",
-                ));
-            }
-            length = Some(parsed);
-        }
+        let length = self.staged_length()?;
         self.h1_streaming_remaining = length;
         if let Some(length) = length {
             // Exactly one framing mechanism, and one canonical length field.
@@ -235,6 +225,27 @@ impl<'a, S> H1SessionAsync<'a, S> {
         Ok(())
     }
 
+    /// The handler's Content-Length: digits only, and every copy the same.
+    fn staged_length(&self) -> std::io::Result<Option<u64>> {
+        let invalid = |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+        let mut length = None;
+        for value in self.rsp_headers.get_all(header::CONTENT_LENGTH) {
+            let value = value.as_bytes().trim_ascii();
+            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return Err(invalid("invalid Content-Length"));
+            }
+            let parsed = std::str::from_utf8(value)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| invalid("invalid Content-Length"))?;
+            if length.is_some_and(|previous| previous != parsed) {
+                return Err(invalid("conflicting Content-Length headers"));
+            }
+            length = Some(parsed);
+        }
+        Ok(length)
+    }
+
     fn remaining_after_chunk(&self, size: usize, last: bool) -> std::io::Result<Option<u64>> {
         let Some(remaining) = self.h1_streaming_remaining else {
             return Ok(None);
@@ -255,15 +266,25 @@ impl<'a, S> H1SessionAsync<'a, S> {
     }
 
     /// Apply the Connection rules and serialize the status line and headers.
-    fn response_head(&mut self) -> String {
+    /// A handler's `Connection: close` ends the connection whatever the
+    /// client asked for.
+    fn response_head(&mut self) -> Vec<u8> {
         // A 101 response must keep its Connection: Upgrade.
         if self.rsp_status != StatusCode::SWITCHING_PROTOCOLS {
-            if !self.keep_alive {
+            if !self.keep_alive() {
+                self.keep_alive = false;
                 self.rsp_headers
                     .insert(header::CONNECTION, HeaderValue::from_static("close"));
-            } else if self.version == Version::HTTP_10 {
+            } else if self.version == Version::HTTP_10
+                && !self
+                    .rsp_headers
+                    .get_all(header::CONNECTION)
+                    .iter()
+                    .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+                    .any(|v| v.trim_ascii().eq_ignore_ascii_case(b"keep-alive"))
+            {
                 self.rsp_headers
-                    .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+                    .append(header::CONNECTION, HeaderValue::from_static("keep-alive"));
             }
         }
 
@@ -273,21 +294,23 @@ impl<'a, S> H1SessionAsync<'a, S> {
         };
         let reason = self.rsp_status.canonical_reason().unwrap_or("OK");
 
-        let mut head = String::with_capacity(256);
-        head.push_str(ver);
-        head.push(' ');
-        head.push_str(self.rsp_status.as_str());
-        head.push(' ');
-        head.push_str(reason);
-        head.push_str("\r\n");
+        let mut head = Vec::with_capacity(256);
+        head.extend_from_slice(ver.as_bytes());
+        head.push(b' ');
+        head.extend_from_slice(self.rsp_status.as_str().as_bytes());
+        head.push(b' ');
+        head.extend_from_slice(reason.as_bytes());
+        head.extend_from_slice(b"\r\n");
 
+        // Values go out as their bytes: HeaderValue already rules out CR, LF
+        // and NUL, and may hold non-ASCII (obs-text) bytes.
         for (k, v) in self.rsp_headers.iter() {
-            head.push_str(k.as_str());
-            head.push_str(": ");
-            head.push_str(v.to_str().unwrap_or_default());
-            head.push_str("\r\n");
+            head.extend_from_slice(k.as_str().as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(v.as_bytes());
+            head.extend_from_slice(b"\r\n");
         }
-        head.push_str("\r\n");
+        head.extend_from_slice(b"\r\n");
         head
     }
 
@@ -310,19 +333,24 @@ impl<'a, S> H1SessionAsync<'a, S> {
 }
 
 #[async_trait::async_trait(?Send)]
-impl<'a, S> Session for H1SessionAsync<'a, S>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+impl Session for H1SessionAsync<'_> {
     #[inline]
     fn peer_addr(&self) -> &IpAddr {
         &self.peer
     }
 
+    /// The authority of an absolute-form or CONNECT target, which RFC 9112
+    /// §3.2.2 puts before Host, else the Host header.
     #[inline]
     fn req_host(&self) -> Option<(String, Option<u16>)> {
+        use crate::network::http::server::parse_authority;
+        if let Some(authority) = self.uri.authority()
+            && let Some(a) = parse_authority(authority.as_str())
+        {
+            return Some(a);
+        }
         let v = self.req_headers.get(header::HOST)?.to_str().ok()?;
-        crate::network::http::server::parse_authority(v)
+        parse_authority(v)
     }
 
     #[inline]
@@ -366,11 +394,6 @@ where
     }
 
     #[inline]
-    fn req_body(&mut self, _timeout: std::time::Duration) -> std::io::Result<&[u8]> {
-        Ok(&self.req_body)
-    }
-
-    #[inline]
     async fn req_body_async(
         &mut self,
         _timeout: std::time::Duration,
@@ -383,17 +406,160 @@ where
     }
 
     #[inline]
-    fn write_all_eom(&mut self, status: &[u8]) -> std::io::Result<()> {
-        self.status_code(StatusCode::from_bytes(status).map_err(std::io::Error::other)?);
-        self.eom()
-    }
-
-    #[inline]
     fn status_code(&mut self, code: StatusCode) -> &mut Self {
         self.rsp_status = code;
         self
     }
 
+    // Append like the other sessions: repeated fields such as Set-Cookie must all be sent.
+    #[inline]
+    fn header(&mut self, key: HeaderName, val: HeaderValue) -> std::io::Result<&mut Self> {
+        self.rsp_headers.append(key, val);
+        Ok(self)
+    }
+
+    #[inline]
+    fn header_str(&mut self, name: &str, value: &str) -> std::io::Result<&mut Self> {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(std::io::Error::other)?;
+        let header_value = HeaderValue::from_str(value).map_err(std::io::Error::other)?;
+        self.rsp_headers.append(header_name, header_value);
+        Ok(self)
+    }
+
+    #[inline]
+    fn headers(&mut self, headers: &HeaderMap) -> std::io::Result<&mut Self> {
+        for (k, v) in headers.iter() {
+            self.rsp_headers.append(k.clone(), v.clone());
+        }
+        Ok(self)
+    }
+
+    #[inline]
+    fn headers_str(&mut self, header_val: &[(&str, &str)]) -> std::io::Result<&mut Self> {
+        for (name, value) in header_val.iter() {
+            let header_name =
+                HeaderName::from_bytes(name.as_bytes()).map_err(std::io::Error::other)?;
+            let header_value = HeaderValue::from_str(value).map_err(std::io::Error::other)?;
+            self.rsp_headers.append(header_name, header_value);
+        }
+        Ok(self)
+    }
+
+    #[inline]
+    fn body(&mut self, body: Bytes) -> &mut Self {
+        self.rsp_body = body;
+        self
+    }
+
+    #[inline]
+    async fn eom_async(&mut self) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        if self.rsp_started {
+            return Err(std::io::Error::other("response already started"));
+        }
+
+        // HEAD describes the GET representation. 1xx/204 forbid Content-Length;
+        // omit it on 304 rather than inventing a zero-length representation.
+        if self.response_must_not_have_body() {
+            if self.rsp_status.is_informational()
+                || self.rsp_status == StatusCode::NO_CONTENT
+                || self.rsp_status == StatusCode::NOT_MODIFIED
+            {
+                self.rsp_headers.remove(header::CONTENT_LENGTH);
+            } else if !self.rsp_headers.contains_key(header::CONTENT_LENGTH) {
+                self.rsp_headers.insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&self.rsp_body.len().to_string())
+                        .map_err(std::io::Error::other)?,
+                );
+            }
+            self.rsp_body = Bytes::new();
+            self.rsp_headers.remove(header::TRANSFER_ENCODING);
+        } else {
+            // The same rules as the sync session: framed by Content-Length
+            // alone, which must match the body. Nothing is written on failure.
+            let body_len = self.rsp_body.len() as u64;
+            crate::network::http::session::check_h1_buffered_framing(
+                self.staged_length()?,
+                self.rsp_headers.contains_key(header::TRANSFER_ENCODING),
+                body_len,
+            )?;
+            self.rsp_headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&body_len.to_string()).map_err(std::io::Error::other)?,
+            );
+        }
+
+        let head = self.response_head();
+        self.rsp_started = true;
+        self.stream.write_all(&head).await?;
+        if !self.rsp_body.is_empty() {
+            self.stream.write_all(&self.rsp_body).await?;
+        }
+        self.stream.flush().await?;
+        self.sent = true;
+        Ok(())
+    }
+}
+
+/// Blocks the Tokio worker: fails on a current-thread runtime.
+impl BlockingSession for H1SessionAsync<'_> {
+    #[inline]
+    fn req_body(&mut self, _timeout: std::time::Duration) -> std::io::Result<&[u8]> {
+        Ok(&self.req_body)
+    }
+
+    #[inline]
+    fn write_all_eom(&mut self, status: &[u8]) -> std::io::Result<()> {
+        let status = StatusCode::from_bytes(status)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        self.status_code(status);
+        self.eom()
+    }
+
+    #[inline]
+    fn eom(&mut self) -> std::io::Result<()> {
+        if self.sent {
+            return Err(std::io::Error::other("response already sent"));
+        }
+
+        if self.h1_streaming {
+            if !self.h1_streaming_headers_sent {
+                // will error (not panic) on current-thread runtime
+                self.start_h1_streaming()?;
+            }
+            // Only a chunked stream has a terminator; a fixed-length one must be complete.
+            match (self.h1_stream_body, self.h1_streaming_remaining) {
+                (StreamBody::Chunked, _) => self.write_blocking(b"0\r\n\r\n")?,
+                (StreamBody::Length, Some(n)) if n != 0 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "stream ended before Content-Length",
+                    ));
+                }
+                _ => {}
+            }
+            self.sent = true;
+            return Ok(());
+        }
+
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| std::io::Error::other("H1SessionAsync requires a Tokio runtime"))?;
+
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+            return Err(std::io::Error::other(
+                "H1SessionAsync::eom() (sync) is not supported on Tokio current-thread runtime; \
+                 use eom_async().await or run a multi-thread runtime.",
+            ));
+        }
+
+        tokio::task::block_in_place(|| handle.block_on(async { self.eom_async().await }))
+    }
+}
+
+/// Blocks the Tokio worker: fails on a current-thread runtime.
+impl H1Streaming for H1SessionAsync<'_> {
     #[inline]
     fn start_h1_streaming(&mut self) -> std::io::Result<()> {
         // If we’re on a current-thread runtime, this returns an error instead of panicking.
@@ -414,49 +580,9 @@ where
         let head = self.response_head();
 
         self.rsp_started = true;
-        self.write_blocking(head.as_bytes())?;
+        self.write_blocking(&head)?;
         self.h1_streaming_headers_sent = true;
         Ok(())
-    }
-
-    /// Async header flush, preserving a known length or using chunked encoding.
-    async fn start_h1_streaming_async(&mut self) -> std::io::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        if self.sent {
-            return Err(std::io::Error::other("response already sent"));
-        }
-        if self.h1_streaming_headers_sent {
-            return Ok(());
-        }
-        if self.rsp_started {
-            return Err(std::io::Error::other(
-                "response head was only partly written",
-            ));
-        }
-
-        self.prepare_h1_streaming()?;
-        let head = self.response_head();
-
-        self.rsp_started = true;
-        self.stream.write_all(head.as_bytes()).await?;
-        self.stream.flush().await?;
-        self.h1_streaming_headers_sent = true;
-        Ok(())
-    }
-
-    #[inline]
-    fn start_h2_streaming(&mut self) -> std::io::Result<super::h2_session::H2Stream> {
-        Err(std::io::Error::other(
-            "start_h2_streaming is not supported in H1SessionAsync",
-        ))
-    }
-
-    #[inline]
-    async fn start_h3_streaming(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "start_h3_streaming is not supported in H1SessionAsync",
-        ))
     }
 
     #[inline]
@@ -497,6 +623,35 @@ where
         }
         self.h1_streaming_remaining = remaining;
 
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl H1StreamingAsync for H1SessionAsync<'_> {
+    /// Async header flush, preserving a known length or using chunked encoding.
+    async fn start_h1_streaming_async(&mut self) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        if self.sent {
+            return Err(std::io::Error::other("response already sent"));
+        }
+        if self.h1_streaming_headers_sent {
+            return Ok(());
+        }
+        if self.rsp_started {
+            return Err(std::io::Error::other(
+                "response head was only partly written",
+            ));
+        }
+
+        self.prepare_h1_streaming()?;
+        let head = self.response_head();
+
+        self.rsp_started = true;
+        self.stream.write_all(&head).await?;
+        self.stream.flush().await?;
+        self.h1_streaming_headers_sent = true;
         Ok(())
     }
 
@@ -541,157 +696,35 @@ where
 
         Ok(())
     }
+}
 
-    #[inline]
-    async fn send_h3_data(&mut self, _chunk: Bytes, _end_stream: bool) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "send_h3_data is not supported in H1SessionAsync",
-        ))
-    }
-
-    // Append like the other sessions: repeated fields such as Set-Cookie must all be sent.
-    #[inline]
-    fn header(&mut self, key: HeaderName, val: HeaderValue) -> std::io::Result<&mut Self> {
-        self.rsp_headers.append(key, val);
-        Ok(self)
-    }
-
-    #[inline]
-    fn header_str(&mut self, name: &str, value: &str) -> std::io::Result<&mut Self> {
-        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(std::io::Error::other)?;
-        let header_value = HeaderValue::from_str(value).map_err(std::io::Error::other)?;
-        self.rsp_headers.append(header_name, header_value);
-        Ok(self)
-    }
-
-    #[inline]
-    fn headers(&mut self, headers: &HeaderMap) -> std::io::Result<&mut Self> {
-        for (k, v) in headers.iter() {
-            self.rsp_headers.append(k.clone(), v.clone());
-        }
-        Ok(self)
-    }
-
-    #[inline]
-    fn headers_str(&mut self, header_val: &[(&str, &str)]) -> std::io::Result<&mut Self> {
-        for (name, value) in header_val.iter() {
-            let header_name =
-                HeaderName::from_bytes(name.as_bytes()).map_err(std::io::Error::other)?;
-            let header_value = HeaderValue::from_str(value).map_err(std::io::Error::other)?;
-            self.rsp_headers.append(header_name, header_value);
-        }
-        Ok(self)
-    }
-
-    #[inline]
-    fn body(&mut self, body: Bytes) -> &mut Self {
-        self.rsp_body = body;
-        self
-    }
-
-    #[inline]
-    fn eom(&mut self) -> std::io::Result<()> {
-        if self.sent {
-            return Err(std::io::Error::other("response already sent"));
-        }
-
-        if self.h1_streaming {
-            if !self.h1_streaming_headers_sent {
-                // will error (not panic) on current-thread runtime
-                self.start_h1_streaming()?;
-            }
-            // Only a chunked stream has a terminator; a fixed-length one must be complete.
-            match (self.h1_stream_body, self.h1_streaming_remaining) {
-                (StreamBody::Chunked, _) => self.write_blocking(b"0\r\n\r\n")?,
-                (StreamBody::Length, Some(n)) if n != 0 => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "stream ended before Content-Length",
-                    ));
-                }
-                _ => {}
-            }
-            self.sent = true;
-            return Ok(());
-        }
-
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| std::io::Error::other("H1SessionAsync requires a Tokio runtime"))?;
-
-        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-            return Err(std::io::Error::other(
-                "H1SessionAsync::eom() (sync) is not supported on Tokio current-thread runtime; \
-                 use eom_async().await or run a multi-thread runtime.",
-            ));
-        }
-
-        tokio::task::block_in_place(|| handle.block_on(async { self.eom_async().await }))
-    }
-
-    #[inline]
-    async fn eom_async(&mut self) -> std::io::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        if self.rsp_started {
-            return Err(std::io::Error::other("response already started"));
-        }
-
-        // HEAD describes the GET representation. 1xx/204 forbid Content-Length;
-        // omit it on 304 rather than inventing a zero-length representation.
-        if self.response_must_not_have_body() {
-            if self.rsp_status.is_informational()
-                || self.rsp_status == StatusCode::NO_CONTENT
-                || self.rsp_status == StatusCode::NOT_MODIFIED
-            {
-                self.rsp_headers.remove(header::CONTENT_LENGTH);
-            } else if !self.rsp_headers.contains_key(header::CONTENT_LENGTH) {
-                self.rsp_headers.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&self.rsp_body.len().to_string())
-                        .map_err(std::io::Error::other)?,
-                );
-            }
-            self.rsp_body = Bytes::new();
-            self.rsp_headers.remove(header::TRANSFER_ENCODING);
-        } else {
-            // Ensure Content-Length cause we’re not doing chunked responses here
-            if !self.rsp_headers.contains_key(header::CONTENT_LENGTH) {
-                let len = self.rsp_body.len().to_string();
-                self.rsp_headers.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&len).map_err(std::io::Error::other)?,
-                );
-            }
-        }
-
-        let head = self.response_head();
-        self.rsp_started = true;
-        self.stream.write_all(head.as_bytes()).await?;
-        if !self.rsp_body.is_empty() {
-            self.stream.write_all(&self.rsp_body).await?;
-        }
-        self.stream.flush().await?;
-        self.sent = true;
-        Ok(())
-    }
-
-    #[cfg(feature = "net-ws-server")]
+#[cfg(feature = "net-ws-server")]
+#[async_trait::async_trait(?Send)]
+impl crate::network::http::session::WsSessionAsync for H1SessionAsync<'_> {
     #[inline]
     fn is_ws(&self) -> bool {
         self.is_ws
     }
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_accept(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_accept is not implemented for H1SessionAsync, use ws_accept_async instead",
-        ))
-    }
-
-    #[cfg(feature = "net-ws-server")]
+    /// Answer a WebSocket upgrade with `101`. A request that is not one (a GET
+    /// with `Upgrade: websocket`, a `Connection: upgrade` token, a key and
+    /// version 13) gets a `400` that closes the connection, and an error, as
+    /// the sync `ws_accept` does.
     async fn ws_accept_async(&mut self) -> std::io::Result<()> {
         use crate::network::http::ws;
+
+        if !ws::is_h1_ws_upgrade(&self.method, &self.req_headers) {
+            if !self.rsp_started {
+                self.reset_response();
+                self.keep_alive = false;
+                self.status_code(http::StatusCode::BAD_REQUEST);
+                self.eom_async().await?;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a WebSocket upgrade request",
+            ));
+        }
 
         let key = self
             .req_headers
@@ -727,17 +760,6 @@ where
         Ok(())
     }
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_read(
-        &mut self,
-    ) -> std::io::Result<(crate::network::http::ws::OpCode, bytes::Bytes, bool)> {
-        Err(std::io::Error::other(
-            "ws_read is not implemented for H1SessionAsync, use ws_read_async instead",
-        ))
-    }
-
-    #[cfg(feature = "net-ws-server")]
     async fn ws_read_async(&mut self) -> std::io::Result<(ws::OpCode, bytes::Bytes, bool)> {
         use crate::network::http::ws;
         if !self.is_ws {
@@ -748,26 +770,12 @@ where
         ws::ws_read_frame(
             &mut self.stream,
             &mut self.ws_scratch,
-            1 << 20,
+            crate::network::http::session::MAX_WS_FRAME_BYTES,
             self.ws_frame_timeout,
         )
         .await
     }
 
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    #[inline]
-    fn ws_write(
-        &mut self,
-        _op: crate::network::http::ws::OpCode,
-        _payload: &bytes::Bytes,
-        _fin: bool,
-    ) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_write is not implemented for H1SessionAsync, use ws_write_async instead",
-        ))
-    }
-
-    #[cfg(feature = "net-ws-server")]
     async fn ws_write_async(
         &mut self,
         op: ws::OpCode,
@@ -783,7 +791,6 @@ where
         ws::ws_write_to_io(&mut self.stream, op, payload, fin).await
     }
 
-    #[cfg(feature = "net-ws-server")]
     async fn ws_close_async(&mut self, reason: Option<bytes::Bytes>) -> std::io::Result<()> {
         use crate::network::http::ws;
         // Same payload as the sync ws_close: normal closure plus an optional UTF-8 reason.
@@ -801,11 +808,8 @@ where
         let _ = self.ws_write_async(ws::OpCode::Close, payload, true).await;
         Ok(())
     }
-
-    #[cfg(all(feature = "net-ws-server", feature = "net-h1-server"))]
-    fn ws_close(&mut self, _reason: Option<&bytes::Bytes>) -> std::io::Result<()> {
-        Err(std::io::Error::other(
-            "ws_close is not implemented for H1SessionAsync",
-        ))
-    }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/network/http/h1_session_async_tests.rs"]
+mod tests;

@@ -36,11 +36,35 @@ fn session_ctx(
         on_event: None,
         dc_next_id: Arc::new(AtomicU64::new(1)),
         on_dc_message,
-        last_keyreq_ms: Arc::new(AtomicU64::new(0)),
         last_bitrate_change_ms: Arc::new(AtomicU64::new(0)),
-        rtmp: None,
+        bitrate_ceiling_kbps: Arc::new(AtomicI32::new(StreamCtrl::default().bitrate_kbps)),
+        offers: Arc::new(std::sync::Mutex::new(TokenBucket::new(
+            OFFER_BURST,
+            OFFERS_PER_SEC,
+            Instant::now(),
+        ))),
+        restart: Arc::new(std::sync::Mutex::new(RestartSchedule::default())),
     };
     (ctx, out_rx, exits_rx)
+}
+
+/// A hub registry of the test's own, so tests never touch the process's
+/// shared capture.
+fn test_registry<H: super::Hub>() -> &'static super::HubRegistry<H> {
+    Box::leak(Box::new(super::HubRegistry::new()))
+}
+
+/// A hub core whose bus watcher runs until the hub stops. Call it inside a
+/// runtime context.
+fn test_hub_core(id: u64, pipeline: gstreamer::Pipeline) -> super::HubCore {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let watch = stop.child_token();
+    super::HubCore {
+        id,
+        pipeline,
+        stop,
+        bus_handle: tokio::spawn(async move { watch.cancelled().await }),
+    }
 }
 
 /// One masked client-to-server WebSocket frame (mask key zero).
@@ -356,9 +380,11 @@ async fn negotiated_peer_streams_samples_and_receives_data_channel_messages() {
             frame_counter: Arc::new(AtomicU64::new(0)),
             dropped_counter: Arc::new(AtomicU64::new(0)),
         },
-        audio_stream: None,
+        ctrl: StreamCtrl::default(),
         stop: media_stop.clone(),
         tasks: vec![tokio::spawn(async move { task_stop.cancelled().await })],
+        _lease: test_registry::<CaptureHub>().lease(),
+        _audio_lease: None,
     });
     let (video, pc_id) = {
         let peer = ctx.peer.lock().await;
@@ -412,8 +438,14 @@ async fn negotiated_peer_streams_samples_and_receives_data_channel_messages() {
     assert!(ctx.peer.lock().await.is_none());
     assert!(ctx.runtime.read().await.is_none());
     assert!(ctx.track_slot.read().await.is_none());
-    assert!(media_stop.is_cancelled());
-    assert!(pipeline_is_null(&pipeline));
+    // The media stops in the background, without holding up the session.
+    timeout(WAIT, async {
+        while !(media_stop.is_cancelled() && pipeline_is_null(&pipeline)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the media did not stop");
     assert!(!video.write(&h264_frame, Duration::from_millis(33)));
     // A stale notice, for a peer already handled, changes nothing.
     handle_peer_exit(&ctx, ended).await;
@@ -691,6 +723,18 @@ async fn fragmented_signaling_cannot_exceed_message_limit() {
         "sec-websocket-key",
         http::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
     );
+    headers.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("websocket"),
+    );
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::SEC_WEBSOCKET_VERSION,
+        http::HeaderValue::from_static("13"),
+    );
     let mut session = H1SessionAsync::new(
         "127.0.0.1".parse().unwrap(),
         &mut io,
@@ -767,6 +811,18 @@ async fn flooding_client_cannot_stall_the_session() {
     headers.insert(
         "sec-websocket-key",
         http::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+    );
+    headers.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("websocket"),
+    );
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::SEC_WEBSOCKET_VERSION,
+        http::HeaderValue::from_static("13"),
     );
     let mut session = H1SessionAsync::new(
         "127.0.0.1".parse().unwrap(),
@@ -1023,59 +1079,62 @@ async fn client_fps_is_capped_at_the_capture_rate() {
 }
 
 /// When a shard stops, its runtime drops the sessions' tasks without running
-/// their cleanup. The last slot dropped still stops the capture.
+/// their cleanup. The last capture lease dropped still stops the capture.
+/// Session slots alone (connected browsers without media) do not keep it.
 #[test]
-fn last_session_out_stops_capture_even_when_its_task_is_dropped() {
+fn last_stream_out_stops_capture_even_when_its_task_is_dropped() {
     use super::*;
     gst::init().unwrap();
-    let counter: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
-    let hubs: &'static HubSlot = Box::leak(Box::new(RwLock::new(None)));
+    let hubs = test_registry::<CaptureHub>();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let hub_on = |rt: &tokio::runtime::Runtime, pipeline: &gst::Pipeline| {
         let _entered = rt.enter();
-        let stop = CancellationToken::new();
-        let watch = stop.child_token();
         CaptureHub {
-            id: 0,
-            pipeline: pipeline.clone(),
-            stop,
-            bus_handle: tokio::spawn(async move { watch.cancelled().await }),
+            core: test_hub_core(0, pipeline.clone()),
             tx: broadcast::channel(1).0,
         }
     };
     let pipeline = launch_pipeline("test", "fakesrc is-live=true ! fakesink", None).unwrap();
     pipeline.set_state(gst::State::Playing).unwrap();
     let hub = hub_on(&rt, &pipeline);
-    let stop = hub.stop.clone();
-    assert!(hub.is_running());
-    *hubs.try_write().unwrap() = Some(Arc::new(hub));
+    let stop = hub.core.stop.clone();
+    assert!(hub.core.is_running());
+    *hubs.slot.try_write().unwrap() = Some(Arc::new(hub));
 
-    let outside = SessionSlot::reserve(counter, hubs, 0).unwrap();
+    // An idle session holds a slot but no lease.
+    let sessions: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    let idle_session = SessionSlot::reserve(sessions, 0).unwrap();
+
+    let outside = hubs.lease();
     let local = tokio::task::LocalSet::new();
     for _ in 0..2 {
-        let slot = SessionSlot::reserve(counter, hubs, 0).unwrap();
+        let lease = hubs.lease();
         local.spawn_local(async move {
-            let _slot = slot;
+            let _lease = lease;
             std::future::pending::<()>().await
         });
     }
     rt.block_on(local.run_until(tokio::task::yield_now()));
-    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert_eq!(hubs.leases(), 3);
 
     // The shard stops with two sessions unfinished; one session remains.
     drop(local);
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-    assert!(hubs.try_read().unwrap().is_some());
+    assert_eq!(hubs.leases(), 1);
+    assert!(hubs.slot.try_read().unwrap().is_some());
     assert!(!stop.is_cancelled());
 
-    // The last one leaves: the hub stops and capture goes NULL.
+    // The last one leaves: the hub stops and capture goes NULL, although a
+    // session without media is still connected.
     drop(outside);
-    assert_eq!(counter.load(Ordering::SeqCst), 0);
-    assert!(hubs.try_read().unwrap().is_none());
+    assert_eq!(hubs.leases(), 0);
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    assert!(hubs.slot.try_read().unwrap().is_none());
     assert!(stop.is_cancelled());
+    drop(idle_session);
+    assert_eq!(sessions.load(Ordering::SeqCst), 0);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pipeline_is_null(&pipeline) {
         assert!(Instant::now() < deadline, "capture is still running");
@@ -1088,7 +1147,7 @@ fn last_session_out_stops_capture_even_when_its_task_is_dropped() {
         .unwrap();
     let stale = hub_on(&old, &pipeline);
     drop(old);
-    assert!(!stale.is_running());
+    assert!(!stale.core.is_running());
 }
 
 #[test]
@@ -1103,9 +1162,27 @@ fn rtmp_runs_as_its_own_pipeline() {
     };
     // Parses into a separate pipeline fed by `rawsrc`, or is disabled when
     // this host lacks an RTMP element.
-    if let Some((pipeline, appsrc)) = build_rtmp_pipeline(&rtmp, 30).unwrap() {
-        assert!(pipeline.by_name("rawsrc").is_some());
-        assert!(appsrc.is_live());
+    if let Some(built) = build_rtmp_pipeline(&rtmp, 30).unwrap() {
+        assert!(built.pipeline.by_name("rawsrc").is_some());
+        assert!(built.video.is_live());
+        // Audio comes in through an appsrc fed from the shared audio hub (or
+        // with silence): the pipeline never opens an audio device itself.
+        if let Some(audio) = built.audio.as_ref() {
+            assert!(audio.is_live());
+            let caps = audio.caps().unwrap();
+            assert!(caps.can_intersect(&RAW_AUDIO_CAPS.parse::<gst::Caps>().unwrap()));
+        }
+        let has_device = built
+            .pipeline
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                e.factory().is_some_and(|f| {
+                    ["autoaudiosrc", "wasapi2src", "audiotestsrc"].contains(&f.name().as_str())
+                })
+            });
+        assert!(!has_device);
     }
     // A key that could alter the description disables RTMP.
     let unsafe_key = RtmpBroadcaster {
@@ -1130,4 +1207,920 @@ fn session_slots_never_exceed_the_limit() {
     assert_eq!(counter.load(Ordering::SeqCst), 5);
     // zero means unlimited
     assert!(try_reserve(&counter, 0));
+}
+
+/// The first line of the server's answer to one WS upgrade from `peer`
+/// carrying `headers`.
+async fn ws_upgrade_status(
+    server: &Server,
+    peer: &str,
+    path: &str,
+    headers: &[(&'static str, &'static str)],
+) -> String {
+    use super::*;
+    use crate::network::http::h1_session_async::H1SessionAsync;
+    use tokio::io::AsyncReadExt;
+    let (mut io, mut client) = tokio::io::duplex(1 << 16);
+    let mut map = http::HeaderMap::new();
+    map.insert(
+        "sec-websocket-key",
+        http::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+    );
+    map.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("websocket"),
+    );
+    map.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    map.insert(
+        http::header::SEC_WEBSOCKET_VERSION,
+        http::HeaderValue::from_static("13"),
+    );
+    for (name, value) in headers {
+        map.insert(*name, http::HeaderValue::from_static(value));
+    }
+    let mut session = H1SessionAsync::new(
+        peer.parse().unwrap(),
+        &mut io,
+        (http::Method::GET, http::Version::HTTP_11),
+        path.parse().unwrap(),
+        (map, Bytes::new()),
+        true,
+        true,
+    );
+    // A client that sends a close frame right away, so an accepted session
+    // ends at once.
+    session.ws_seed(&client_frame(0x8, &1000_u16.to_be_bytes()));
+    let _ = tokio::time::timeout(Duration::from_secs(5), server.call(&mut session))
+        .await
+        .expect("the upgrade hung");
+    drop(session);
+    drop(io);
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    response.lines().next().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn default_config_is_closed() {
+    use super::*;
+    let cfg = ServerConfig::default();
+    assert_eq!(cfg.max_sessions, 8);
+    assert_eq!(cfg.effective_max_sessions(), 8);
+    assert!(cfg.auth_token.is_none());
+    assert!(!cfg.allow_unauthenticated);
+    assert_eq!(cfg.audio, AudioSource::Disabled);
+    assert!(!cfg.ws_ping_interval.is_zero() && !cfg.ws_idle_timeout.is_zero());
+
+    // The session cap never exceeds the ICE port range, and is never zero
+    // (which would mean unlimited).
+    let small = ServerConfig {
+        udp_min: 50000,
+        udp_max: 50003,
+        max_sessions: 100,
+        ..Default::default()
+    };
+    assert_eq!(small.effective_max_sessions(), 4);
+    let unlimited = ServerConfig {
+        max_sessions: 0,
+        ..small.clone()
+    };
+    assert_eq!(unlimited.effective_max_sessions(), 4);
+    let inverted = ServerConfig {
+        udp_min: 2,
+        udp_max: 1,
+        ..Default::default()
+    };
+    assert_eq!(inverted.effective_max_sessions(), 1);
+    assert!(
+        inverted
+            .check_bind_addr("127.0.0.1:8080".parse().unwrap())
+            .is_err()
+    );
+
+    // Without a token, only loopback binds pass.
+    let public: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    assert!(
+        cfg.check_bind_addr("127.0.0.1:8080".parse().unwrap())
+            .is_ok()
+    );
+    assert!(cfg.check_bind_addr("[::1]:8080".parse().unwrap()).is_ok());
+    let err = cfg.check_bind_addr(public).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    let empty_token = ServerConfig {
+        auth_token: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(empty_token.check_bind_addr(public).is_err());
+    let token = ServerConfig {
+        auth_token: Some("secret".into()),
+        ..Default::default()
+    };
+    assert!(token.check_bind_addr(public).is_ok());
+    let opted_in = ServerConfig {
+        allow_unauthenticated: true,
+        ..Default::default()
+    };
+    assert!(opted_in.check_bind_addr(public).is_ok());
+}
+
+#[test]
+fn loopback_names_and_origins() {
+    use super::*;
+    for host in [
+        "localhost",
+        "LOCALHOST",
+        "127.0.0.1",
+        "127.8.9.1",
+        "::1",
+        "[::1]",
+        "localhost.",
+        "app.localhost",
+        "a.b-c.LOCALHOST",
+        "app.localhost.",
+    ] {
+        assert!(is_loopback_name(host), "{host}");
+    }
+    for host in [
+        "example.com",
+        "10.0.0.1",
+        "0.0.0.0",
+        "localhost.evil.com",
+        "",
+        ".localhost",
+        "evillocalhost",
+        "a..localhost",
+        "a b.localhost",
+        "localhost..",
+    ] {
+        assert!(!is_loopback_name(host), "{host}");
+    }
+    for origin in [
+        "http://localhost:8080",
+        "https://127.0.0.1",
+        "http://[::1]:3000",
+        "http://localhost",
+        "http://app.localhost:5173",
+        "http://[::1]",
+    ] {
+        assert!(is_loopback_origin(origin), "{origin}");
+    }
+    for origin in [
+        "https://evil.example",
+        "http://localhost.evil.example:8080",
+        "null",
+        "",
+        "http://10.0.0.2:8080",
+        // Userinfo: the host is evil.example.
+        "http://localhost:80@evil.example",
+        "http://localhost@evil.example",
+        "http://127.0.0.1:80@evil.example:8080",
+        "http://localhost:80/@evil.example",
+        "http://localhost#@evil.example",
+        "http://localhost:8x",
+        "http://localhost:",
+        "http://[::1]x",
+        "http://[localhost]",
+        "http://::1",
+        "://localhost",
+        "http://",
+    ] {
+        assert!(!is_loopback_origin(origin), "{origin}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unauthenticated_signaling_is_loopback_only() {
+    use super::*;
+    let open = Server::new(ServerConfig::default(), StreamCtrl::default(), None, None);
+    // A remote client is refused without a token.
+    let status = ws_upgrade_status(&open, "203.0.113.5", "/", &[]).await;
+    assert!(status.contains("403"), "{status}");
+    // A local browser steered by a foreign page (or a rebound DNS name) is
+    // refused too.
+    let status = ws_upgrade_status(
+        &open,
+        "127.0.0.1",
+        "/",
+        &[("origin", "https://evil.example")],
+    )
+    .await;
+    assert!(status.contains("403"), "{status}");
+    let status = ws_upgrade_status(&open, "127.0.0.1", "/", &[("host", "evil.example:8080")]).await;
+    assert!(status.contains("403"), "{status}");
+    // A local page, or a local non-browser client, is accepted.
+    let status = ws_upgrade_status(
+        &open,
+        "127.0.0.1",
+        "/",
+        &[
+            ("host", "localhost:8080"),
+            ("origin", "http://localhost:8080"),
+        ],
+    )
+    .await;
+    assert!(status.contains("101"), "{status}");
+    let status = ws_upgrade_status(&open, "::ffff:127.0.0.1", "/", &[]).await;
+    assert!(status.contains("101"), "{status}");
+    // Names under .localhost resolve to loopback in browsers.
+    let status = ws_upgrade_status(
+        &open,
+        "127.0.0.1",
+        "/",
+        &[
+            ("host", "app.localhost:8080"),
+            ("origin", "http://app.localhost:8080"),
+        ],
+    )
+    .await;
+    assert!(status.contains("101"), "{status}");
+    // An origin whose host hides behind userinfo is not loopback.
+    let status = ws_upgrade_status(
+        &open,
+        "127.0.0.1",
+        "/",
+        &[
+            ("host", "localhost:8080"),
+            ("origin", "http://localhost:80@evil.example"),
+        ],
+    )
+    .await;
+    assert!(status.contains("403"), "{status}");
+    // A Host that does not parse is not known to be loopback.
+    let status = ws_upgrade_status(&open, "127.0.0.1", "/", &[("host", "localhost:99999")]).await;
+    assert!(status.contains("403"), "{status}");
+
+    // The explicit opt-in admits remote clients.
+    let opted_in = Server::new(
+        ServerConfig {
+            allow_unauthenticated: true,
+            ..Default::default()
+        },
+        StreamCtrl::default(),
+        None,
+        None,
+    );
+    let status = ws_upgrade_status(&opted_in, "203.0.113.5", "/", &[]).await;
+    assert!(status.contains("101"), "{status}");
+
+    // With a token, the token decides, from any address.
+    let token = Server::new(
+        ServerConfig {
+            auth_token: Some("secret".into()),
+            ..Default::default()
+        },
+        StreamCtrl::default(),
+        None,
+        None,
+    );
+    let status = ws_upgrade_status(&token, "203.0.113.5", "/", &[]).await;
+    assert!(status.contains("401"), "{status}");
+    let status = ws_upgrade_status(&token, "203.0.113.5", "/?token=secret", &[]).await;
+    assert!(status.contains("101"), "{status}");
+}
+
+/// A half-open client (it neither sends nor closes) is pinged, then closed
+/// once the idle timeout passes, which ends its session.
+#[tokio::test(flavor = "current_thread")]
+async fn silent_client_is_pinged_then_closed() {
+    use super::*;
+    use crate::network::http::h1_session_async::H1SessionAsync;
+    use tokio::io::AsyncReadExt;
+    let server = Server::new(
+        ServerConfig {
+            ws_ping_interval: Duration::from_millis(50),
+            ws_idle_timeout: Duration::from_millis(200),
+            ..Default::default()
+        },
+        StreamCtrl::default(),
+        None,
+        None,
+    );
+    let (mut io, mut client) = tokio::io::duplex(1 << 16);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "sec-websocket-key",
+        http::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+    );
+    headers.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("websocket"),
+    );
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::SEC_WEBSOCKET_VERSION,
+        http::HeaderValue::from_static("13"),
+    );
+    let mut session = H1SessionAsync::new(
+        "127.0.0.1".parse().unwrap(),
+        &mut io,
+        (http::Method::GET, http::Version::HTTP_11),
+        "/".parse().unwrap(),
+        (headers, Bytes::new()),
+        true,
+        true,
+    );
+    tokio::time::timeout(Duration::from_secs(5), server.call(&mut session))
+        .await
+        .expect("an idle session was never closed")
+        .unwrap();
+    drop(session);
+    drop(io);
+    let mut output = Vec::new();
+    client.read_to_end(&mut output).await.unwrap();
+    // Unmasked server frames: a ping (0x89, empty) and a close with 1001.
+    assert!(output.windows(2).any(|w| w == [0x89, 0x00]), "no ping sent");
+    let close = [0x88, 2 + "idle timeout".len() as u8, 0x03, 0xe9];
+    assert!(output.windows(4).any(|w| w == close), "no idle close sent");
+}
+
+#[test]
+fn token_bucket_allows_bursts_then_refills() {
+    use super::*;
+    let t0 = Instant::now();
+    let mut bucket = TokenBucket::new(3.0, 0.5, t0);
+    assert!(bucket.try_take(t0));
+    assert!(bucket.try_take(t0));
+    assert!(bucket.try_take(t0));
+    assert!(!bucket.try_take(t0));
+    assert!(!bucket.try_take(t0 + Duration::from_millis(1900)));
+    assert!(bucket.try_take(t0 + Duration::from_millis(2000)));
+    assert!(!bucket.try_take(t0 + Duration::from_millis(2100)));
+    // Refills only up to the burst size.
+    let later = t0 + Duration::from_secs(600);
+    assert!((0..3).all(|_| bucket.try_take(later)));
+    assert!(!bucket.try_take(later));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn offers_are_rate_limited() {
+    use super::*;
+    let (ctx, mut out_rx, _exits) = session_ctx(None);
+    let offer = serde_json::to_string(&WsMsg::Offer("not sdp".into())).unwrap();
+    let mut parse_errors = 0;
+    for _ in 0..OFFER_BURST as usize {
+        if handle_ws_json(ctx.clone(), &offer).await.is_err() {
+            parse_errors += 1;
+        }
+    }
+    assert_eq!(parse_errors, OFFER_BURST as usize);
+    handle_ws_json(ctx.clone(), &offer).await.unwrap();
+    let mut limited = false;
+    while let Ok(msg) = out_rx.try_recv() {
+        limited |= matches!(&msg, WsMsg::Error(e) if e.starts_with("too many offers"));
+    }
+    assert!(limited);
+}
+
+#[test]
+fn restarts_are_debounced_and_spaced() {
+    use super::*;
+    let t0 = Instant::now();
+    let mut schedule = RestartSchedule::default();
+    assert!(!schedule.take_due(t0));
+    schedule.request(t0);
+    // A burst pushes the single pending restart back.
+    schedule.request(t0 + Duration::from_millis(100));
+    assert!(!schedule.take_due(t0 + RESTART_DEBOUNCE));
+    let t1 = t0 + Duration::from_millis(100) + RESTART_DEBOUNCE;
+    assert!(schedule.take_due(t1));
+    assert!(!schedule.take_due(t0 + Duration::from_secs(5)));
+    // The next one waits out the minimum interval.
+    schedule.request(t1);
+    assert!(!schedule.take_due(t1 + RESTART_DEBOUNCE));
+    assert!(schedule.take_due(t1 + RESTART_MIN_INTERVAL));
+    // Cancelled restarts never run.
+    schedule.request(t1 + Duration::from_secs(10));
+    schedule.cancel();
+    assert!(!schedule.take_due(t1 + Duration::from_secs(60)));
+}
+
+/// A flood of size-changing Ctrl messages schedules one restart instead of
+/// rebuilding the encoder for each.
+#[tokio::test(flavor = "current_thread")]
+async fn restarting_ctrls_are_coalesced() {
+    use super::*;
+    let (ctx, mut out_rx, _exits) = session_ctx(None);
+    let (media_tx, _media_rx) = mpsc::channel(1);
+    let track = SampleTrack {
+        kind: MediaKind::Video,
+        tx: media_tx,
+    };
+    *ctx.track_slot.write().await = Some(track.clone());
+    *ctx.audio_track_slot.write().await = Some(track);
+    for i in 0..50 {
+        let width = 640 + 2 * i;
+        let ctrl = format!(
+            r#"{{"type":"Ctrl","data":{{"width":{width},"height":480,"fps":30,"bitrate_kbps":1000}}}}"#
+        );
+        handle_ws_json(ctx.clone(), &ctrl).await.unwrap();
+    }
+    assert!(ctx.restart_schedule().due.is_some());
+    assert!(ctx.runtime.read().await.is_none());
+    while let Ok(msg) = out_rx.try_recv() {
+        assert!(
+            !matches!(&msg, WsMsg::Info(i) if i.contains("with restart")),
+            "{msg:?}"
+        );
+    }
+    assert_eq!(ctx.ctrl_state.read().await.width, 640 + 2 * 49);
+    assert_eq!(ctx.bitrate_ceiling_kbps.load(Ordering::Relaxed), 1000);
+}
+
+#[test]
+fn bitrate_adaptation_respects_the_client_ceiling() {
+    use super::*;
+    let (min, _) = StreamCtrl::KBPS_RANGE;
+    // No estimate: no change (it used to count as infinite bandwidth).
+    assert_eq!(adapted_bitrate(6000, 6000, None), None);
+    assert_eq!(adapted_bitrate(6000, 6000, Some(f64::NAN)), None);
+    assert_eq!(adapted_bitrate(6000, 6000, Some(0.0)), None);
+    // Plenty of bandwidth: never above the client's choice, even above
+    // the old 12 Mbps cap.
+    assert_eq!(adapted_bitrate(6000, 6000, Some(1e9)), None);
+    assert_eq!(adapted_bitrate(5000, 6000, Some(1e9)), Some(5500));
+    assert_eq!(adapted_bitrate(20_000, 50_000, Some(1e9)), Some(22_000));
+    // Too little: down, but not below the encoder minimum (no jump to 600).
+    assert_eq!(adapted_bitrate(6000, 6000, Some(1e6)), Some(4500));
+    assert_eq!(adapted_bitrate(min, 6000, Some(1.0)), None);
+    assert_eq!(adapted_bitrate(400, 400, Some(1.0)), Some(min));
+    // A lowered ceiling pulls the bitrate down.
+    assert_eq!(adapted_bitrate(8000, 4000, Some(6.0e6)), Some(4000));
+}
+
+#[test]
+fn audio_is_off_unless_configured() {
+    use super::*;
+    assert_eq!(AudioSource::Disabled.launch_desc().unwrap(), None);
+    assert_eq!(
+        AudioSource::Custom("audiotestsrc is-live=true".into())
+            .launch_desc()
+            .unwrap()
+            .as_deref(),
+        Some("audiotestsrc is-live=true")
+    );
+    assert!(AudioSource::Custom("  ".into()).launch_desc().is_err());
+}
+
+/// Captured frames are shared with the encoders, not copied per viewer.
+#[test]
+fn pushed_frames_share_the_captured_bytes() {
+    use super::*;
+    gst::init().unwrap();
+    let source = gst_app::AppSrc::builder().build();
+    configure_raw_source(&source).unwrap();
+    let data = Bytes::from(vec![7u8; 64 * 64 * 3 / 2]);
+    let frame = CapturedFrame {
+        data: data.clone(),
+        caps: gst::Caps::builder("video/x-raw")
+            .field("format", "NV12")
+            .field("width", 64_i32)
+            .field("height", 64_i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build(),
+        dur: Duration::from_millis(33),
+    };
+    let sink = gst_app::AppSink::builder().sync(false).build();
+    let pipeline = gst::Pipeline::new();
+    pipeline
+        .add_many([source.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+        .unwrap();
+    source.link(&sink).unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    push_captured_frame(&source, &frame, &mut 0).unwrap();
+    let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(3));
+    pipeline.set_state(gst::State::Null).unwrap();
+    let sample = sample.expect("frame");
+    let map = sample.buffer().unwrap().map_readable().unwrap();
+    assert_eq!(map.as_slice().as_ptr(), data.as_ptr());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn flooded_socket_cannot_starve_the_others() {
+    use super::*;
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sender.send_to(b"a", a.local_addr().unwrap()).await.unwrap();
+    sender.send_to(b"b", b.local_addr().unwrap()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sockets = [a, b];
+    let mut buf = [0u8; 16];
+    let (_, _, first) = recv_from_any(&sockets, &mut buf, 1).await.unwrap();
+    assert_eq!(first, 1);
+    let (_, _, next) = recv_from_any(&sockets, &mut buf, 1).await.unwrap();
+    assert_eq!(next, 0);
+}
+
+#[test]
+fn hfactory_start_refuses_public_bind_without_token() {
+    use crate::network::http::server::HFactory;
+
+    let server = Server::new(Default::default(), Default::default(), None, None);
+    let public: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let err = HFactory::on_start(&server, public).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(HFactory::on_start(&server, "127.0.0.1:8080".parse().unwrap()).is_ok());
+}
+
+/// An empty `auth_token` is no token: a loopback client without one is
+/// accepted, and a remote client is refused as without a token.
+#[tokio::test(flavor = "current_thread")]
+async fn empty_token_is_no_token() {
+    use super::*;
+    let server = Server::new(
+        ServerConfig {
+            auth_token: Some(String::new()),
+            ..Default::default()
+        },
+        StreamCtrl::default(),
+        None,
+        None,
+    );
+    let status = ws_upgrade_status(&server, "127.0.0.1", "/", &[]).await;
+    assert!(status.contains("101"), "{status}");
+    let status = ws_upgrade_status(&server, "203.0.113.5", "/", &[]).await;
+    assert!(status.contains("403"), "{status}");
+}
+
+/// A re-offer (as a browser's ICE restart sends) replaces the peer within a
+/// one-port ICE range: the old peer gives its port up before the new one
+/// binds.
+#[tokio::test(flavor = "current_thread")]
+async fn reoffer_rebinds_the_port_the_old_peer_held() {
+    use super::*;
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (mut ctx, _out_rx, _exits) = session_ctx(None);
+    ctx.cfg = Arc::new(ServerConfig {
+        stun_urls: Vec::new(),
+        udp_min: port,
+        udp_max: port,
+        ..Default::default()
+    });
+    let offer = || {
+        let mut client = RtcConfig::new().build(Instant::now());
+        client.add_local_candidate(Candidate::host("127.0.0.1:9".parse().unwrap(), "udp").unwrap());
+        let mut api = client.sdp_api();
+        api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, _pending) = api.apply().unwrap();
+        offer.to_sdp_string()
+    };
+    let peer_on_port = |peer: &Option<PeerHandle>| {
+        let peer = peer.as_ref().unwrap();
+        assert!(peer.local_addrs.iter().all(|a| a.port() == port));
+        peer.pc_id
+    };
+    renegotiate(&ctx, offer()).await.unwrap();
+    let first = peer_on_port(&*ctx.peer.lock().await);
+    renegotiate(&ctx, offer()).await.unwrap();
+    let second = peer_on_port(&*ctx.peer.lock().await);
+    assert_ne!(first, second);
+    drop_session_peer(&ctx, None, "test done").await;
+}
+
+/// The session loop resets its idle clock after a handler that ran inline,
+/// so a slow capture start does not get a live client closed as idle.
+#[tokio::test(flavor = "current_thread")]
+async fn inline_handler_time_is_not_idle_time() {
+    use super::*;
+    let mut last_inbound = Instant::now() - Duration::from_secs(60);
+    let out = run_inline(&mut last_inbound, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        7
+    })
+    .await;
+    assert_eq!(out, 7);
+    assert!(last_inbound.elapsed() < Duration::from_millis(50));
+}
+
+/// The encoder's startup keyframe does not use up the throttle: the request
+/// the peer's connecting makes right after is granted.
+#[test]
+fn first_keyframe_request_is_always_granted() {
+    use super::*;
+    let t0 = Instant::now();
+    let mut throttle = KeyframeThrottle::default();
+    assert!(throttle.allow(t0));
+    assert!(!throttle.allow(t0 + Duration::from_millis(100)));
+    assert!(throttle.allow(t0 + KEYFRAME_MIN_INTERVAL));
+}
+
+/// A last lease dropped while another task held the hub slot's lock (as an
+/// aborted capture task inside `ensure_capture_hub` can) cannot stop the
+/// hub itself; the lock holder's recheck on release does.
+#[test]
+fn hub_left_without_leases_under_the_lock_is_stopped_on_release() {
+    use super::*;
+    gst::init().unwrap();
+    let hubs = test_registry::<CaptureHub>();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hub = {
+        let _entered = rt.enter();
+        CaptureHub {
+            core: test_hub_core(0, gst::Pipeline::new()),
+            tx: broadcast::channel(1).0,
+        }
+    };
+    let stop = hub.core.stop.clone();
+    *hubs.slot.try_write().unwrap() = Some(Arc::new(hub));
+
+    let lease = hubs.lease();
+    // With a lease held, a recheck leaves the hub alone.
+    drop(IdleRecheck { registry: hubs });
+    assert!(hubs.slot.try_read().unwrap().is_some());
+
+    let recheck = IdleRecheck { registry: hubs };
+    let guard = hubs.slot.try_write().unwrap();
+    drop(lease);
+    drop(guard);
+    assert_eq!(hubs.leases(), 0);
+    assert!(
+        hubs.slot.try_read().unwrap().is_some(),
+        "the lease stopped it"
+    );
+    drop(recheck);
+    assert!(hubs.slot.try_read().unwrap().is_none());
+    assert!(stop.is_cancelled());
+}
+
+/// A hub stopped while its broadcast still waited for the previous one hands
+/// that one on: the next hub's broadcast waits for it, not just for the
+/// stopped hub's task.
+#[tokio::test(flavor = "current_thread")]
+async fn rtmp_waits_for_a_predecessor_a_stopped_hub_handed_on() {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    let a_done = Arc::new(AtomicBool::new(false));
+    let a_release = CancellationToken::new();
+    let a = {
+        let (done, release) = (a_done.clone(), a_release.clone());
+        RtmpTask(tokio::spawn(async move {
+            release.cancelled().await;
+            done.store(true, Ordering::SeqCst);
+            None
+        }))
+    };
+    let b_stop = CancellationToken::new();
+    b_stop.cancel();
+    let b = RtmpTask(tokio::spawn(async move {
+        await_previous_rtmp(Some(a), &b_stop).await.err()
+    }));
+    let c = tokio::spawn(async move {
+        await_previous_rtmp(Some(b), &CancellationToken::new())
+            .await
+            .is_ok()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!c.is_finished(), "C started while A was still running");
+    a_release.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), c)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(a_done.load(Ordering::SeqCst));
+}
+
+/// The audio source is opened once for every subscriber: subscribers that
+/// arrive together share one start, and the hub runs while any of them (a
+/// viewer or the RTMP broadcast) holds a lease. Viewers leaving while the
+/// broadcast runs do not stop it.
+#[tokio::test(flavor = "current_thread")]
+async fn shared_audio_starts_once_and_runs_while_leased() {
+    use super::*;
+    gst::init().unwrap();
+    let hubs = test_registry::<AudioHub>();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let start = || {
+        let starts = starts.clone();
+        async move {
+            starts.fetch_add(1, Ordering::SeqCst);
+            // Let the other subscribers arrive while this one starts.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(AudioHub {
+                core: test_hub_core(next_hub_id(), gst::Pipeline::new()),
+                opus: Some(broadcast::channel(4).0),
+                raw: broadcast::channel(4).0,
+            })
+        }
+    };
+
+    let broadcast_lease = hubs.lease();
+    let viewers: Vec<_> = (0..3).map(|_| hubs.lease()).collect();
+    let (a, b, c) = tokio::join!(hubs.ensure(start), hubs.ensure(start), hubs.ensure(start));
+    let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "the device was opened twice"
+    );
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&b, &c));
+    let stop = a.core.stop.clone();
+    drop((a, b, c));
+
+    // Every viewer leaves; the broadcast's lease keeps the capture.
+    drop(viewers);
+    assert!(hubs.slot.try_read().unwrap().is_some());
+    assert!(!stop.is_cancelled());
+    // A viewer rejoining shares the running hub.
+    let viewer = hubs.lease();
+    hubs.ensure(start).await.unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    drop(viewer);
+
+    // The broadcast stops too: the device is released.
+    drop(broadcast_lease);
+    assert!(hubs.slot.try_read().unwrap().is_none());
+    assert!(stop.is_cancelled());
+}
+
+/// With audio disabled (the default), nothing opens or starts an audio hub.
+#[tokio::test(flavor = "current_thread")]
+async fn disabled_audio_opens_nothing() {
+    use super::*;
+    assert!(!audio_enabled(&AudioSource::Disabled));
+    assert!(audio_enabled(&AudioSource::Platform));
+    let err = ensure_audio_hub(&AudioSource::Disabled)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(AUDIO_HUBS.slot.try_read().unwrap().is_none());
+}
+
+/// A feed skips what it fell behind on, rejoins a hub that stopped (with a
+/// retry after a failed attempt), and a join interrupted by dropping `next`
+/// is not started again.
+#[tokio::test(flavor = "current_thread")]
+async fn feed_skips_lag_and_rejoins_a_stopped_hub() {
+    use super::*;
+    type Hubs = Arc<std::sync::Mutex<Vec<(broadcast::Sender<u32>, CancellationToken)>>>;
+    let hubs: Hubs = Arc::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let subscribe: SubscribeFn<u32> = {
+        let (hubs, attempts) = (hubs.clone(), attempts.clone());
+        Arc::new(move || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let hubs = hubs.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if attempt == 1 {
+                    return Err(std::io::Error::other("device busy"));
+                }
+                let (tx, rx) = broadcast::channel(2);
+                let stopped = CancellationToken::new();
+                hubs.lock().unwrap().push((tx, stopped.clone()));
+                Ok((rx, stopped))
+            })
+        })
+    };
+    let mut feed = Feed::new(subscribe);
+    feed.retry_min = Duration::from_millis(10);
+    feed.retry_max = Duration::from_millis(40);
+    feed.delay = feed.retry_min;
+    let stop = CancellationToken::new();
+
+    // Interrupted mid-join, the join goes on and is not repeated.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), feed.next(&stop))
+            .await
+            .is_err()
+    );
+    assert!(matches!(feed.next(&stop).await, Some(FeedEvent::Joined)));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let (tx, hub_stopped) = hubs.lock().unwrap()[0].clone();
+    for i in 0..5 {
+        tx.send(i).unwrap();
+    }
+    // Lagged: the oldest items are gone, the newest follow.
+    assert!(matches!(feed.next(&stop).await, Some(FeedEvent::Item(3))));
+    assert!(matches!(feed.next(&stop).await, Some(FeedEvent::Item(4))));
+
+    hub_stopped.cancel();
+    assert!(matches!(feed.next(&stop).await, Some(FeedEvent::Lost)));
+    assert!(matches!(
+        feed.next(&stop).await,
+        Some(FeedEvent::RetryFailed(_, _))
+    ));
+    assert!(matches!(feed.next(&stop).await, Some(FeedEvent::Joined)));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let (tx, _) = hubs.lock().unwrap()[1].clone();
+    tx.send(7).unwrap();
+    assert!(matches!(feed.next(&stop).await, Some(FeedEvent::Item(7))));
+
+    stop.cancel();
+    assert!(feed.next(&stop).await.is_none());
+}
+
+/// The broadcast thread starts once however often it is asked, a server
+/// clone (a connection's service) going away leaves it running, and the
+/// last clone dropped outside a runtime stops it and waits for it to end.
+#[test]
+fn rtmp_broadcast_starts_once_and_stops_with_the_last_clone() {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    let lifetime = RtmpLifetime::default();
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+    let ended = Arc::new(AtomicBool::new(false));
+    let start = || {
+        let (ran_tx, ended) = (ran_tx.clone(), ended.clone());
+        Background::spawn("test-rtmp", move |stop| {
+            ran_tx.send(()).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(stop.cancelled());
+            // Draining the broadcast takes a while.
+            std::thread::sleep(Duration::from_millis(50));
+            ended.store(true, Ordering::SeqCst);
+        })
+    };
+    assert!(lifetime.start_once(start));
+    assert!(!lifetime.start_once(start));
+    ran_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let service = lifetime.clone();
+    drop(service);
+    assert!(ran_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(!ended.load(Ordering::SeqCst));
+
+    drop(lifetime);
+    assert!(ended.load(Ordering::SeqCst), "the drop did not wait");
+}
+
+/// A server starts its RTMP broadcast when it starts serving (its
+/// `on_start` succeeds), not when it is built or refused, and shares it
+/// with the services it makes per connection.
+#[test]
+fn server_starts_its_broadcast_when_it_starts_serving() {
+    use super::*;
+    // A key unsafe for a pipeline description: the broadcast thread starts
+    // and ends at once, without touching the screen.
+    let rtmp = RtmpBroadcaster {
+        ingest_url: "rtmp://127.0.0.1:1/live".into(),
+        stream_key: "key\" ! fakesink".into(),
+        bitrate_kbps: None,
+        gop_seconds: None,
+    };
+    let server = Server::new(
+        ServerConfig::default(),
+        StreamCtrl::default(),
+        None,
+        Some(rtmp),
+    );
+    let started = |s: &Server| s.broadcast.0.lock().unwrap().is_some();
+    assert!(!started(&server));
+    assert!(HFactory::on_start(&server, "0.0.0.0:8080".parse().unwrap()).is_err());
+    assert!(!started(&server));
+    HFactory::on_start(&server, "127.0.0.1:8080".parse().unwrap()).unwrap();
+    assert!(started(&server));
+    let service = server.async_service(0);
+    assert!(Arc::ptr_eq(&service.broadcast.0, &server.broadcast.0));
+
+    // Without RTMP nothing starts.
+    let plain = Server::new(ServerConfig::default(), StreamCtrl::default(), None, None);
+    HFactory::on_start(&plain, "127.0.0.1:8080".parse().unwrap()).unwrap();
+    assert!(!started(&plain));
+}
+
+/// The audio hub's one pipeline yields both Opus packets for viewers and raw
+/// audio for RTMP (with a test source standing in for a device).
+#[tokio::test(flavor = "current_thread")]
+async fn audio_hub_fans_out_opus_and_raw_audio() {
+    use super::*;
+    gst::init().unwrap();
+    if !gst_has_element("opusenc") || !gst_has_element("opusparse") {
+        return;
+    }
+    let hub = start_audio_hub("audiotestsrc is-live=true".into())
+        .await
+        .unwrap();
+    let mut opus = hub.opus.as_ref().unwrap().subscribe();
+    let mut raw = hub.raw.subscribe();
+    let wait = Duration::from_secs(5);
+    use tokio::time::timeout;
+    let packet = timeout(wait, opus.recv()).await.unwrap().unwrap();
+    assert!(!packet.data.is_empty());
+    assert_eq!(packet.duration, Duration::from_millis(20));
+    let pcm = timeout(wait, raw.recv()).await.unwrap().unwrap();
+    // Whole stereo S16 frames.
+    assert!(!pcm.is_empty() && pcm.len() % 4 == 0, "{}", pcm.len());
+    assert!(!raw_audio_duration(pcm.len()).is_zero());
+    stop_hub(Arc::new(hub)).await;
 }

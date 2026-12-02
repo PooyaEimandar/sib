@@ -30,6 +30,25 @@ fn main() {
     };
     let version = version(seconds);
     println!("cargo:rustc-env=SIB_BUILD_VERSION={version}");
+
+    macos_rpaths();
+}
+
+/// On macOS, libfdb_c installs to /usr/local/lib and GStreamer ships as a
+/// framework; neither is on the default dyld search path, so tests and
+/// examples need rpaths to load them. Native libraries other than
+/// GStreamer can resolve there too: with the framework's pkg-config first on
+/// PATH, rdkafka's OpenSSL links against the framework's libssl. So every macOS
+/// build gets both (an rpath to a missing directory is ignored). Other targets
+/// never did need them, and an MSVC linker rejects the flag.
+fn macos_rpaths() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/local/lib");
+    println!(
+        "cargo:rustc-link-arg=-Wl,-rpath,/Library/Frameworks/GStreamer.framework/Versions/1.0/lib"
+    );
 }
 
 fn now() -> u64 {

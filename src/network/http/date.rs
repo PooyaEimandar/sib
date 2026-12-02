@@ -2,48 +2,35 @@ use once_cell::sync::Lazy;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn unix_now() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 /// Current UNIX time in seconds, updated once per second.
-static NOW_SEC: Lazy<AtomicU64> = Lazy::new(|| {
-    AtomicU64::new(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    )
-});
+static NOW_SEC: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(unix_now().as_secs()));
 
-/// Start the background ticker that updates NOW_SEC.
-/// MUST be called exactly once at program startup.
+static TICKER: std::sync::Once = std::sync::Once::new();
+
+/// Start the background ticker that updates NOW_SEC. Only the first call
+/// starts it; `init_global_poller` and the HTTP/1.1 servers all call it.
 pub(crate) fn start_date_ticker() {
-    may::go!(|| {
-        let mut last_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        NOW_SEC.store(last_sec, Ordering::Relaxed);
-
-        loop {
-            // Align to next second boundary.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-
-            let sleep_ms = 1_000u64.saturating_sub(now.subsec_millis() as u64);
-            may::coroutine::sleep(std::time::Duration::from_millis(sleep_ms));
-
-            // Common case: advance one second without another syscall.
-            last_sec = last_sec.wrapping_add(1);
-
-            // Periodic resync to avoid drift.
-            if (last_sec & 0x3f) == 0 {
-                last_sec = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+    TICKER.call_once(|| {
+        let ticker = may::coroutine::Builder::new().name("Sib_Date_Ticker".to_owned());
+        let spawned = may::go!(ticker, || {
+            loop {
+                // Read the clock on every tick: counting sleeps would fall
+                // behind whenever a sleep overran.
+                let now = unix_now();
+                NOW_SEC.store(now.as_secs(), Ordering::Relaxed);
+                // Wake just after the next second starts.
+                let left = 1_000_000_000 - u64::from(now.subsec_nanos());
+                may::coroutine::sleep(std::time::Duration::from_nanos(left));
             }
-
-            NOW_SEC.store(last_sec, Ordering::Relaxed);
+        });
+        if let Err(e) = spawned {
+            tracing::error!("could not start the Date header ticker: {e}");
         }
     });
 }
@@ -228,5 +215,20 @@ mod tests {
         .unwrap();
         assert_eq!(date.len(), 29);
         assert!(date.ends_with(" GMT"));
+    }
+
+    #[test]
+    fn ticker_starts_once_and_follows_the_clock() {
+        let before = NOW_SEC.load(Ordering::Relaxed);
+        start_date_ticker();
+        start_date_ticker();
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        let ticked = NOW_SEC.load(Ordering::Relaxed);
+        let now = unix_now().as_secs();
+        assert!(ticked > before, "the ticker did not run");
+        assert!(
+            now.abs_diff(ticked) <= 1,
+            "ticker at {ticked}, clock at {now}"
+        );
     }
 }

@@ -96,7 +96,7 @@ const UPGRADE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websock
 #[cfg(feature = "net-h1-server")]
 #[test]
 fn sync_session_aborts_unmasked_client_frames_after_upgrade() {
-    use crate::network::http::{h1_session::new_session, session::Session};
+    use crate::network::http::{h1_session::new_session, session::WsSession};
     struct Duplex {
         input: io::Cursor<Vec<u8>>,
         output: Vec<u8>,
@@ -156,15 +156,16 @@ async fn async_server_closes_unmasked_frames_from_buffered_or_new_input() {
     use crate::network::http::{
         h2_server,
         server::H2Config,
-        session::{HAsyncService, Session},
+        session::{HAsyncService, WsSessionAsync},
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_util::sync::CancellationToken;
 
+    // serve_h1 runs it only on H1SessionAsync, which has WebSocket.
     struct Echo;
     #[async_trait::async_trait(?Send)]
-    impl HAsyncService for Echo {
-        async fn call<S: Session>(&self, session: &mut S) -> io::Result<()> {
+    impl<S: WsSessionAsync> HAsyncService<S> for Echo {
+        async fn call(&self, session: &mut S) -> io::Result<()> {
             session.ws_accept_async().await?;
             loop {
                 let (op, payload, fin) = session.ws_read_async().await?;
@@ -444,4 +445,47 @@ fn only_the_first_offered_subprotocol_is_selected() {
         http::HeaderValue::from_static("a b, chat"),
     );
     assert_eq!(select_subprotocol(&headers), None);
+}
+
+#[test]
+fn upgrade_needs_a_16_byte_key_and_finds_upgrade_in_any_connection_line() {
+    let request = |connection: &[&'static str], keys: &[&'static str]| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::UPGRADE,
+            http::HeaderValue::from_static("websocket"),
+        );
+        headers.insert(
+            http::header::SEC_WEBSOCKET_VERSION,
+            http::HeaderValue::from_static("13"),
+        );
+        for value in connection {
+            headers.append(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static(value),
+            );
+        }
+        for key in keys {
+            headers.append(
+                http::header::SEC_WEBSOCKET_KEY,
+                http::HeaderValue::from_static(key),
+            );
+        }
+        is_h1_ws_upgrade(&http::Method::GET, &headers)
+    };
+    const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    assert!(request(&["Upgrade"], &[KEY]));
+    assert!(request(&["keep-alive, Upgrade"], &[KEY]));
+    // The token may sit in a later Connection line.
+    assert!(request(&["keep-alive", "upgrade"], &[KEY]));
+    assert!(!request(&["keep-alive"], &[KEY]));
+
+    // Present is not enough: base64 of exactly 16 bytes, sent once.
+    assert!(!request(&["Upgrade"], &[]));
+    assert!(!request(&["Upgrade"], &["x"]));
+    assert!(!request(&["Upgrade"], &["dGhlIHNhbXBsZSBub25j"]));
+    assert!(!request(&["Upgrade"], &["dGhlIHNhbXBsZSBub25jZSE="]));
+    assert!(!request(&["Upgrade"], &["dGhlIHNhbXBsZSBub25jZQ!!"]));
+    assert!(!request(&["Upgrade"], &[KEY, KEY]));
 }

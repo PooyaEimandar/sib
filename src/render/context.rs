@@ -83,6 +83,13 @@ pub struct RenderContext {
     pub window: Arc<Window>,
     pub size: PhysicalSize<u32>,
     device_lost: Arc<Mutex<Option<String>>>,
+    /// The last acquired texture was suboptimal: reconfigure after presenting it.
+    reconfigure_after_present: bool,
+    /// The surface was already reconfigured once for a suboptimal texture at
+    /// the current size. Some platforms report every texture as suboptimal
+    /// (for example a rotated or scaled surface); reconfiguring each frame
+    /// would not help there, so it is retried only after a resize.
+    suboptimal_reconfigured: bool,
 }
 
 pub struct Frame {
@@ -166,6 +173,8 @@ impl RenderContext {
             window,
             size,
             device_lost,
+            reconfigure_after_present: false,
+            suboptimal_reconfigured: false,
         })
     }
 
@@ -209,6 +218,8 @@ impl RenderContext {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
+        self.reconfigure_after_present = false;
+        self.suboptimal_reconfigured = false;
     }
 
     /// Returns an error once the GPU device has been lost. A lost device
@@ -233,10 +244,10 @@ impl RenderContext {
     pub fn acquire_frame(&mut self) -> RenderResult<Option<Frame>> {
         let surface_texture = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(texture) => texture,
+            // Still presentable: render it, and reconfigure after `present`.
             CurrentSurfaceTexture::Suboptimal(texture) => {
-                drop(texture);
-                self.surface.configure(&self.device, &self.surface_config);
-                return Ok(None);
+                self.reconfigure_after_present = !self.suboptimal_reconfigured;
+                texture
             }
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(None),
             CurrentSurfaceTexture::Outdated => {
@@ -266,5 +277,20 @@ impl RenderContext {
 
     pub fn submit(&self, encoder: wgpu::CommandEncoder) {
         self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Present `frame`. If it was suboptimal, reconfigure the surface
+    /// afterwards (once per size), so the next frame can be optimal.
+    pub fn present(&mut self, frame: Frame) {
+        let Frame {
+            surface_texture,
+            view,
+        } = frame;
+        drop(view);
+        self.queue.present(surface_texture);
+        if std::mem::take(&mut self.reconfigure_after_present) {
+            self.surface.configure(&self.device, &self.surface_config);
+            self.suboptimal_reconfigured = true;
+        }
     }
 }

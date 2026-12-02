@@ -116,7 +116,6 @@ impl TextItem {
 
 pub struct TextOverlay {
     font_system: glyphon::FontSystem,
-    cache: glyphon::Cache,
     swash_cache: glyphon::SwashCache,
     viewport: glyphon::Viewport,
     atlas: glyphon::TextAtlas,
@@ -245,7 +244,6 @@ impl TextOverlay {
 
         Ok(Self {
             font_system,
-            cache,
             swash_cache,
             viewport,
             atlas,

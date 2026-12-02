@@ -132,15 +132,8 @@ impl TextMesh {
         color: [f32; 4],
         options: TextMeshOptions,
     ) -> RenderResult<Self> {
-        let font = FontRef::new(font_data)
-            .map_err(|e| RenderError::message(format!("invalid font: {e}")))?;
-        let units_per_em = font
-            .metrics(Size::unscaled(), LocationRef::default())
-            .units_per_em as f32;
-        if units_per_em <= 0.0 {
-            return Err(RenderError::message("font has invalid units_per_em"));
-        }
-        let outline_glyphs = font.outline_glyphs();
+        // Face 0 must be valid; a collection's other faces load on first use.
+        let mut faces = vec![Some(TextMeshFace::load(font_data, 0)?)];
         let mut font_system = FontSystem::new_with_fonts(std::iter::empty());
         font_system.db_mut().load_font_data(font_data.to_vec());
 
@@ -164,7 +157,17 @@ impl TextMesh {
 
         for run in buffer.layout_runs() {
             for glyph in run.glyphs {
-                let Some(outline) = outline_glyphs.get(GlyphId::from(glyph.glyph_id)) else {
+                // Shaping may pick any face of a font collection (.ttc); its
+                // glyph ids only index that face's outlines.
+                let face_index = font_system
+                    .db()
+                    .face(glyph.font_id)
+                    .map_or(0, |face| face.index);
+                let Some(face) = TextMeshFace::get(&mut faces, font_data, face_index) else {
+                    continue;
+                };
+                let units_per_em = face.units_per_em;
+                let Some(outline) = face.outlines.get(GlyphId::from(glyph.glyph_id)) else {
                     continue;
                 };
                 let mut collector = OutlineCollector::new(curve_steps);
@@ -231,6 +234,18 @@ impl TextMesh {
         let base_index = u32::try_from(self.vertices.len())
             .map_err(|_| RenderError::message("text mesh vertex count exceeds u32"))?;
 
+        // Check every index before changing anything, so an error leaves
+        // `self` untouched.
+        let indices = other
+            .indices
+            .iter()
+            .map(|index| {
+                base_index
+                    .checked_add(*index)
+                    .ok_or_else(|| RenderError::message("text mesh index exceeds u32"))
+            })
+            .collect::<RenderResult<Vec<_>>>()?;
+
         self.vertices
             .extend(other.vertices.iter().copied().map(|mut vertex| {
                 vertex.position[0] += offset[0];
@@ -238,8 +253,7 @@ impl TextMesh {
                 vertex.position[2] += offset[2];
                 vertex
             }));
-        self.indices
-            .extend(other.indices.iter().map(|index| base_index + index));
+        self.indices.extend(indices);
         self.recalculate_bounds();
 
         Ok(())
@@ -260,6 +274,48 @@ impl TextMesh {
             }
         }
         self.bounds = TextMeshBounds { min, max };
+    }
+}
+
+/// The outlines of one face of the font data.
+struct TextMeshFace<'a> {
+    outlines: skrifa::outline::OutlineGlyphCollection<'a>,
+    units_per_em: f32,
+}
+
+impl<'a> TextMeshFace<'a> {
+    fn load(font_data: &'a [u8], index: u32) -> RenderResult<Self> {
+        let font = FontRef::from_index(font_data, index)
+            .map_err(|e| RenderError::message(format!("invalid font: {e}")))?;
+        let units_per_em = font
+            .metrics(Size::unscaled(), LocationRef::default())
+            .units_per_em as f32;
+        if units_per_em <= 0.0 {
+            return Err(RenderError::message("font has invalid units_per_em"));
+        }
+        Ok(Self {
+            outlines: font.outline_glyphs(),
+            units_per_em,
+        })
+    }
+
+    /// Face `index`, loaded on first use. A face that fails to load is
+    /// remembered as missing and its glyphs are skipped.
+    fn get<'f>(
+        faces: &'f mut Vec<Option<Self>>,
+        font_data: &'a [u8],
+        index: u32,
+    ) -> Option<&'f Self> {
+        let slot = usize::try_from(index).ok()?;
+        if faces.len() <= slot {
+            let missing = slot + 1 - faces.len();
+            faces.extend(std::iter::repeat_with(|| None).take(missing));
+            let face = Self::load(font_data, index).ok();
+            if let Some(entry) = faces.get_mut(slot) {
+                *entry = face;
+            }
+        }
+        faces.get(slot)?.as_ref()
     }
 }
 
@@ -478,4 +534,43 @@ fn push_quad(
         .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vertex() -> TextMeshVertex {
+        TextMeshVertex {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+        }
+    }
+
+    #[test]
+    fn append_rejects_index_overflow_and_leaves_mesh_unchanged() {
+        let mut mesh = TextMesh {
+            vertices: vec![vertex()],
+            indices: vec![0],
+            bounds: TextMeshBounds::default(),
+        };
+        let other = TextMesh {
+            vertices: vec![vertex()],
+            indices: vec![u32::MAX],
+            bounds: TextMeshBounds::default(),
+        };
+        assert!(mesh.append(&other, [0.0; 3]).is_err());
+        assert_eq!(mesh.vertices.len(), 1);
+        assert_eq!(mesh.indices, vec![0]);
+
+        let other = TextMesh {
+            vertices: vec![vertex()],
+            indices: vec![0],
+            bounds: TextMeshBounds::default(),
+        };
+        mesh.append(&other, [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(mesh.indices, vec![0, 1]);
+        assert_eq!(mesh.vertices[1].position, [1.0, 0.0, 0.0]);
+    }
 }

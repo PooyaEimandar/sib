@@ -4,10 +4,11 @@ use governor::{Quota, RateLimiter as GovLimiter, clock::Clock};
 use http::{HeaderName, StatusCode, header};
 use std::{
     hash::Hash,
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
-    {net::IpAddr, sync::Arc},
 };
 
 // Keyed limiters keep every key they see until pruned.
@@ -220,8 +221,44 @@ fn hashed_key(prefix: &str, secret: &str) -> String {
     format!("{prefix}:{}", hex::encode(&digest[..16]))
 }
 
-fn ip_bucket_key(ip: IpAddr) -> String {
-    format!("ip:{ip}")
+/// IPv6 prefix whose addresses share one IP bucket by default. A /64 is the
+/// smallest block a network assigns a subscriber, who may use any address in
+/// it, so a narrower key would hand out a fresh bucket per address.
+pub const DEFAULT_IPV6_PREFIX_LEN: u8 = 64;
+
+/// The address an IP bucket is keyed by: an IPv4-mapped IPv6 address as its
+/// IPv4 address, and any other IPv6 address cut to its first `v6_prefix_len`
+/// bits (at most 128).
+pub fn ip_bucket(ip: IpAddr, v6_prefix_len: u8) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let bits = u32::from(v6_prefix_len.min(128));
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    }
+}
+
+fn ip_bucket_key(bucket: IpAddr) -> String {
+    format!("ip:{bucket}")
+}
+
+/// Fresh rlid identities one IP bucket may mint, unless replaced with
+/// [`RateLimitedService::with_rlid_mint_limiter`]: 32 at once, then one every
+/// two seconds. The limiter lives on the [`RlidSigner`]
+/// ([`RlidSigner::mint_limiter`]), so it holds across all services built from
+/// one signer.
+pub fn default_rlid_mint_quota() -> Quota {
+    const PER_MINUTE: NonZeroU32 = match NonZeroU32::new(30) {
+        Some(n) => n,
+        None => NonZeroU32::MIN,
+    };
+    const BURST: NonZeroU32 = match NonZeroU32::new(32) {
+        Some(n) => n,
+        None => NonZeroU32::MIN,
+    };
+    Quota::per_minute(PER_MINUTE).allow_burst(BURST)
 }
 
 #[derive(Clone)]
@@ -234,7 +271,18 @@ impl RLKey {
     /// A user-bucket key for the request, without verifying anything: a hash
     /// of its credential, its rlid cookie value, or its client IP.
     /// `RateLimitedService` verifies credentials and cookies before it trusts them.
+    /// A client without either is keyed by [`ip_key`](Self::ip_key).
     pub fn make_key<S: super::session::Session>(&self, sess: &S) -> String {
+        self.make_key_with_prefix(sess, DEFAULT_IPV6_PREFIX_LEN)
+    }
+
+    /// [`make_key`](Self::make_key), keying a client without a credential
+    /// or cookie by [`ip_key_with_prefix`](Self::ip_key_with_prefix).
+    pub fn make_key_with_prefix<S: super::session::Session>(
+        &self,
+        sess: &S,
+        v6_prefix_len: u8,
+    ) -> String {
         if let Some(credential) = PresentedCredential::from_session(sess) {
             return match credential.as_credential() {
                 Credential::Bearer(token) => hashed_key("jwt", token),
@@ -254,20 +302,40 @@ impl RLKey {
             return format!("ck:{v}");
         }
 
-        self.ip_key(sess)
+        self.ip_key_with_prefix(sess, v6_prefix_len)
     }
 
-    /// Key for the client address, see [`RLKey::client_ip`].
+    /// Key for the client address, see [`RLKey::client_ip`]. IPv6 clients
+    /// are keyed by their /64 ([`DEFAULT_IPV6_PREFIX_LEN`]); a service set up
+    /// with [`RateLimitedService::with_ipv6_prefix_len`] keys them by its own
+    /// prefix, as [`ip_key_with_prefix`](Self::ip_key_with_prefix) does.
     pub fn ip_key<S: super::session::Session>(&self, sess: &S) -> String {
-        ip_bucket_key(self.client_ip(sess))
+        self.ip_key_with_prefix(sess, DEFAULT_IPV6_PREFIX_LEN)
+    }
+
+    /// Key for the client's IP bucket ([`RLKey::ip_bucket`]), with IPv6
+    /// clients keyed by their first `v6_prefix_len` bits.
+    pub fn ip_key_with_prefix<S: super::session::Session>(
+        &self,
+        sess: &S,
+        v6_prefix_len: u8,
+    ) -> String {
+        ip_bucket_key(self.ip_bucket(sess, v6_prefix_len))
+    }
+
+    /// The client's IP bucket: [`RLKey::client_ip`] grouped by [`ip_bucket`]
+    /// with IPv6 clients cut to their first `v6_prefix_len` bits.
+    pub fn ip_bucket<S: super::session::Session>(&self, sess: &S, v6_prefix_len: u8) -> IpAddr {
+        ip_bucket(self.client_ip(sess), v6_prefix_len)
     }
 
     /// The client's address. From a trusted proxy, it is the nearest
     /// X-Forwarded-For hop that is not itself a trusted proxy: hops further left
     /// were written by the client and can be forged. Otherwise it is the peer.
+    /// IPv4-mapped IPv6 addresses are compared and returned as IPv4.
     pub fn client_ip<S: super::session::Session>(&self, sess: &S) -> IpAddr {
-        let peer = *sess.peer_addr();
-        if !self.trusted_proxies.contains(&peer) {
+        let peer = sess.peer_addr().to_canonical();
+        if !self.is_trusted(peer) {
             return peer;
         }
         let headers = sess.req_headers();
@@ -283,12 +351,20 @@ impl RLKey {
             let Ok(ip) = hop.trim().parse::<IpAddr>() else {
                 break;
             };
+            let ip = ip.to_canonical();
             client = ip;
-            if !self.trusted_proxies.contains(&ip) {
+            if !self.is_trusted(ip) {
                 break;
             }
         }
         client
+    }
+
+    /// Whether `ip` (canonical) is one of the trusted proxies, in either form.
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical() == ip)
     }
 }
 
@@ -303,6 +379,18 @@ struct Decision {
     set_cookie: Option<String>,
 }
 
+/// Charges each request to a user bucket and to its client's IP bucket, and
+/// answers 429 when either is empty.
+///
+/// The user bucket is that of a verified credential, else of a valid rlid
+/// cookie, else the IP bucket's key. A client without a cookie is issued one,
+/// but rlid identities cost the client nothing to obtain: one that throws its
+/// cookie away and asks for another gets a fresh user bucket. So new
+/// identities are rationed per IP bucket (see
+/// [`with_rlid_mint_limiter`](Self::with_rlid_mint_limiter)), and against such
+/// a client the IP bucket is the limit that holds; the user bucket only tells
+/// apart well-behaved clients that share an address. Use a verifier for
+/// limits an adversary cannot reset.
 pub struct RateLimitedService<Svc> {
     inner: Svc,
     user_rl: Arc<UserLimiter>,
@@ -310,6 +398,9 @@ pub struct RateLimitedService<Svc> {
     key_policy: RLKey,
     rlid_signer: Arc<RlidSigner>,
     rlid_cookie: bool,
+    // fresh rlid identities, per IP bucket; `None`: the signer's
+    rlid_mint_rl: Option<Arc<IpLimiter>>,
+    ipv6_prefix_len: u8,
     verifier: Option<Arc<dyn CredentialVerifier>>,
     cost: Option<Arc<CostFn>>,
 }
@@ -329,9 +420,31 @@ impl<Svc> RateLimitedService<Svc> {
             key_policy,
             rlid_signer,
             rlid_cookie: true,
+            rlid_mint_rl: None,
+            ipv6_prefix_len: DEFAULT_IPV6_PREFIX_LEN,
             verifier: None,
             cost: None,
         }
+    }
+
+    /// Key IPv6 clients' IP buckets by their first `len` bits (default 64, see
+    /// [`DEFAULT_IPV6_PREFIX_LEN`]); 128 keys each address on its own.
+    pub fn with_ipv6_prefix_len(mut self, len: u8) -> Self {
+        self.ipv6_prefix_len = len.min(128);
+        self
+    }
+
+    /// Ration fresh rlid identities with `limiter`, keyed by IP bucket, in
+    /// place of the default. A client over it is served without a cookie and
+    /// stays limited by its IP. The default limiter, at
+    /// [`default_rlid_mint_quota`], belongs to the [`RlidSigner`]
+    /// ([`RlidSigner::mint_limiter`]), so every service built from the same
+    /// `Arc<RlidSigner>` shares it; a replacement should likewise be one
+    /// limiter shared by the services of all connections and workers, or a
+    /// client that reconnects gets a fresh quota.
+    pub fn with_rlid_mint_limiter(mut self, limiter: Arc<IpLimiter>) -> Self {
+        self.rlid_mint_rl = Some(limiter);
+        self
     }
 
     /// Give each verified client its own user bucket. Without a verifier, or
@@ -366,7 +479,7 @@ impl<Svc> RateLimitedService<Svc> {
     }
 
     #[cfg(feature = "net-h1-server")]
-    fn stamp_429_h1<S: super::session::Session>(
+    fn stamp_429_h1<S: super::session::BlockingSession>(
         sess: &mut S,
         retry_after: Option<Duration>,
     ) -> std::io::Result<()> {
@@ -426,7 +539,8 @@ impl<Svc> RateLimitedService<Svc> {
 
     /// Charge the request to its user and IP buckets.
     fn check<S: super::session::Session>(&self, sess: &S) -> Decision {
-        let client_ip = self.key_policy.client_ip(sess);
+        // The IP bucket: all of an IPv6 client's prefix shares one.
+        let client_ip = self.key_policy.ip_bucket(sess, self.ipv6_prefix_len);
         let (user_key, set_cookie) = match PresentedCredential::from_session(sess) {
             // A credential replaces the cookie identity. An unverified one must
             // not buy a fresh bucket, so it is limited with its IP.
@@ -440,7 +554,7 @@ impl<Svc> RateLimitedService<Svc> {
                 (key, None)
             }
             None if self.rlid_cookie => {
-                let (verified, set_cookie) = self.user_key_and_cookie(sess);
+                let (verified, set_cookie) = self.user_key_and_cookie(sess, client_ip);
                 // A forged or expired cookie must not buy a fresh bucket per request.
                 (
                     verified.unwrap_or_else(|| ip_bucket_key(client_ip)),
@@ -492,6 +606,7 @@ impl<Svc> RateLimitedService<Svc> {
     fn user_key_and_cookie<S: super::session::Session>(
         &self,
         sess: &S,
+        client_ip: IpAddr,
     ) -> (Option<String>, Option<String>) {
         let cookie_header = sess
             .req_header(&header::COOKIE)
@@ -508,23 +623,36 @@ impl<Svc> RateLimitedService<Svc> {
         let verified = rlid_val.as_deref().and_then(|v| self.rlid_signer.verify(v));
         let user_key = verified.as_ref().map(|chk| format!("ck:{}", chk.id));
         // Without a new cookie the client stays limited by IP until a later request.
-        let set_cookie = self.set_cookie_for(verified).unwrap_or_else(|e| {
-            tracing::warn!("rlid cookie not issued: {e}");
-            None
-        });
+        let set_cookie = self
+            .set_cookie_for(verified, client_ip)
+            .unwrap_or_else(|e| {
+                tracing::warn!("rlid cookie not issued: {e}");
+                None
+            });
 
         (user_key, set_cookie)
     }
 
     /// The `Set-Cookie` value for a verified identity that needs refreshing, or
-    /// for a newly minted one.
+    /// for a newly minted one if `client_ip`'s bucket may mint another.
     fn set_cookie_for(
         &self,
         verified: Option<crate::network::http::rlid::VerifyOutcome>,
+        client_ip: IpAddr,
     ) -> std::io::Result<Option<String>> {
         let chk = match verified {
             Some(chk) => chk,
-            None => self.rlid_signer.verify_or_new(None)?,
+            None => {
+                let mint_rl = self
+                    .rlid_mint_rl
+                    .as_ref()
+                    .unwrap_or_else(|| self.rlid_signer.mint_limiter());
+                if mint_rl.check_key(&client_ip).is_err() {
+                    tracing::debug!("rlid mint quota of {client_ip} spent; no cookie issued");
+                    return Ok(None);
+                }
+                self.rlid_signer.verify_or_new(None)?
+            }
         };
         if !chk.must_issue {
             return Ok(None);
@@ -554,12 +682,15 @@ fn charge<K: Hash + Eq + Clone>(
     }
 }
 
+/// Forwards to the inner service on any session it serves, with the
+/// capabilities that session has.
 #[cfg(feature = "net-h1-server")]
-impl<Svc> super::session::HService for RateLimitedService<Svc>
+impl<Svc, SE> super::session::HService<SE> for RateLimitedService<Svc>
 where
-    Svc: super::session::HService,
+    SE: super::session::BlockingSession,
+    Svc: super::session::HService<SE>,
 {
-    fn call<SE: super::session::Session>(&self, sess: &mut SE) -> std::io::Result<()> {
+    fn call(&self, sess: &mut SE) -> std::io::Result<()> {
         let decision = self.check(sess);
 
         if let Some(sc) = decision.set_cookie.as_ref() {
@@ -577,12 +708,15 @@ where
     feature = "net-h2-server",
     all(feature = "net-h3-server", target_os = "linux")
 ))]
+/// Forwards to the inner service on any session it serves, with the
+/// capabilities that session has.
 #[async_trait::async_trait(?Send)]
-impl<Svc> super::session::HAsyncService for RateLimitedService<Svc>
+impl<Svc, SE> super::session::HAsyncService<SE> for RateLimitedService<Svc>
 where
-    Svc: super::session::HAsyncService,
+    SE: super::session::Session,
+    Svc: super::session::HAsyncService<SE>,
 {
-    async fn call<SE: super::session::Session>(&self, sess: &mut SE) -> std::io::Result<()> {
+    async fn call(&self, sess: &mut SE) -> std::io::Result<()> {
         let decision = self.check(sess);
 
         if let Some(sc) = decision.set_cookie.as_ref() {

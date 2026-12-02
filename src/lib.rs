@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 // Runtime code must not panic on unwrap, expect or assert (see [lints.clippy]
 // in Cargo.toml); unit tests may. The non-test build still checks everything else.
 #![cfg_attr(

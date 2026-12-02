@@ -1,5 +1,5 @@
 use crate::network::http::{
-    h1_session::{BUF_LEN, Settled},
+    h1_session::{BUF_LEN, H1Session, Rejected, Settled, shrink_buf},
     session::{H1_413_RESPONSE, HService, RequestBodyTooLarge},
 };
 use bytes::BytesMut;
@@ -59,7 +59,7 @@ pub(crate) enum Flow {
     Close,
 }
 
-pub(crate) fn serve<T: HService>(
+pub(crate) fn serve<T: for<'a> HService<H1Session<'a>>>(
     stream: &mut TcpStream,
     peer_addr: &IpAddr,
     service: T,
@@ -92,44 +92,79 @@ pub(crate) fn serve<T: HService>(
     }
 }
 
-pub(crate) fn serve_tls<T: HService>(
+pub(crate) fn serve_tls<T: for<'a> HService<H1Session<'a>>>(
     stream: &mut boring::ssl::SslStream<DeadlineStream>,
     peer_addr: &IpAddr,
     service: T,
     limits: ConnLimits,
 ) -> std::io::Result<()> {
     let mut conn = Conn::new(limits);
-    // wait_io() never times out; with a read timeout the next read waits instead.
-    let timed = stream
-        .get_ref()
-        .tcp()
-        .read_timeout()
-        .ok()
-        .flatten()
-        .is_some();
+    let mut stream = Coalesce {
+        inner: stream,
+        scratch: Vec::new(),
+    };
 
+    // No wait_io() here: BoringSSL reads one record at a time, so after a
+    // short read more records can sit unread in the socket while the
+    // edge-triggered readiness that announced them is already used up, and
+    // wait_io() would sleep until the client sent more. The next read blocks
+    // in may only after the socket itself has nothing to give.
     loop {
-        match read_write(stream, peer_addr, &mut conn, &service)? {
-            Flow::Close => {
-                // close_notify, then the same lingering close as plain TCP.
-                let _ = stream.shutdown();
-                linger_close(stream.get_mut().tcp_mut(), &mut conn.req_buf);
-                return Ok(());
-            }
-            Flow::Continue(blocked) => {
-                if blocked && !timed {
-                    #[cfg(unix)]
-                    {
-                        use may::io::WaitIo;
-                        stream.get_mut().tcp_mut().wait_io();
-                    }
-                    #[cfg(windows)]
-                    {
-                        may::coroutine::yield_now();
-                    }
-                }
-            }
+        if read_write(&mut stream, peer_addr, &mut conn, &service)? == Flow::Close {
+            // close_notify, then the same lingering close as plain TCP.
+            let _ = stream.inner.shutdown();
+            linger_close(stream.inner.get_mut().tcp_mut(), &mut conn.req_buf);
+            return Ok(());
         }
+    }
+}
+
+/// Copies the slices of a vectored write into one buffer, up to a TLS
+/// record's worth, before writing them. `SslStream` has no `write_vectored`
+/// of its own and would write the first slice only, sealing each part of a
+/// response (status line, headers, body) in a record of its own.
+struct Coalesce<'a, S> {
+    inner: &'a mut S,
+    scratch: Vec<u8>,
+}
+
+impl<S: Read> Read for Coalesce<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for Coalesce<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        // The largest plaintext of one TLS record.
+        const RECORD: usize = 16 * 1024;
+        let mut parts = bufs.iter().filter(|b| !b.is_empty());
+        let Some(first) = parts.next() else {
+            return Ok(0);
+        };
+        if first.len() >= RECORD || parts.next().is_none() {
+            return self.inner.write(first);
+        }
+        // A retried write (after WouldBlock) gets the same bytes again, as
+        // TLS requires, since the caller has not advanced past them.
+        self.scratch.clear();
+        for part in bufs {
+            let room = RECORD - self.scratch.len();
+            if room == 0 {
+                break;
+            }
+            self.scratch
+                .extend_from_slice(&part[..part.len().min(room)]);
+        }
+        self.inner.write(&self.scratch)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -245,7 +280,10 @@ fn linger_close(stream: &mut TcpStream, buf: &mut BytesMut) {
 
 /// Read what the stream has into `buf`; `Ok(true)` when it had no more.
 #[inline]
-pub(crate) fn read(stream: &mut impl Read, buf: &mut bytes::BytesMut) -> std::io::Result<bool> {
+pub(crate) fn read(
+    stream: &mut (impl Read + ?Sized),
+    buf: &mut bytes::BytesMut,
+) -> std::io::Result<bool> {
     const MIN_RESERVE: usize = 1024;
     const BUF_LEN: usize = 16 * 1024;
 
@@ -369,7 +407,7 @@ fn read_write<S, T>(
 ) -> std::io::Result<Flow>
 where
     S: Read + Write,
-    T: HService,
+    T: for<'a> HService<H1Session<'a>>,
 {
     let Conn {
         req_buf,
@@ -415,7 +453,17 @@ where
                 last = Some(Settled::Close);
                 break;
             }
-            Err(e) => return Err(e),
+            Err(e) => match Rejected::response(&e) {
+                // A request the server cannot parse or serve gets a 400, 431
+                // or 501 after the queued responses, then the connection closes.
+                Some(response) => {
+                    tracing::debug!("rejected h1 request from {peer_addr}: {e}");
+                    rsp_buf.extend_from_slice(response);
+                    last = Some(Settled::Close);
+                    break;
+                }
+                None => return Err(e),
+            },
         };
         served = true;
 
@@ -451,6 +499,13 @@ where
         None => {
             let (_, wblocked) = write(stream, rsp_buf)?;
             blocked |= wblocked;
+            // Let go of memory a large request or response grew. `capacity`
+            // still shows each whole allocation here: a response is sent
+            // straight from rsp_buf, which is then cleared, not consumed, and
+            // finish_request measures req_buf before it consumes a body (what
+            // follows the body is at most one read, too little to keep).
+            shrink_buf(req_buf, req_buf.capacity());
+            shrink_buf(rsp_buf, rsp_buf.capacity());
         }
         // The client must get every queued response before the connection closes.
         Some(Settled::Close) => {
@@ -470,7 +525,10 @@ where
     if req_buf.is_empty() {
         *head_deadline = None;
     } else if served || head_deadline.is_none() {
-        *head_deadline = limits.header_timeout.map(|t| Instant::now() + t);
+        // A timeout too large for an Instant means no deadline.
+        *head_deadline = limits
+            .header_timeout
+            .and_then(|t| Instant::now().checked_add(t));
     } else if head_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,

@@ -128,8 +128,10 @@ fn cached_file_refresh_does_not_deadlock() {
 }
 
 #[cfg(feature = "net-h1-server")]
-impl crate::network::http::session::HService for FileService {
-    fn call<S: Session>(&self, session: &mut S) -> std::io::Result<()> {
+impl<S: crate::network::http::session::H1Streaming> crate::network::http::session::HService<S>
+    for FileService
+{
+    fn call(&self, session: &mut S) -> std::io::Result<()> {
         const MIN_BYTES_ON_THE_FLY_SIZE: u64 = 1024;
         const MAX_BYTES_ON_THE_FLY_SIZE: u64 = 512 * 1024; // 512 KB
         const H1_STREAM_THRESHOLD: u64 = 256 * 1024; // 256 KB
@@ -166,109 +168,130 @@ impl crate::network::http::session::HService for FileService {
     feature = "net-h2-server",
     all(feature = "net-h3-server", target_os = "linux")
 ))]
+const ASYNC_ENCODINGS: [EncodingType; 4] = [
+    EncodingType::Zstd { level: 3 },
+    EncodingType::Br {
+        buffer_size: 4096,
+        quality: 4,
+        lgwindow: 19,
+    },
+    EncodingType::Gzip { level: 4 },
+    EncodingType::None,
+];
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+const MIN_MAX_ON_THE_FLY_SIZE: (u64, u64) = (1024, 512 * 1024);
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+const H2_STREAM_THRESHOLD_AND_CHUNK: (u64, usize) = (128 * 1024, 64 * 1024);
+
+#[cfg(any(
+    feature = "net-h2-server",
+    all(feature = "net-h3-server", target_os = "linux")
+))]
+fn alt_svc<S: Session>(session: &mut S) {
+    let _ = session.header(
+        http::header::ALT_SVC,
+        http::HeaderValue::from_static("h3=\":8082\"; ma=86400"),
+    );
+}
+
+#[cfg(feature = "net-h2-server")]
 #[async_trait::async_trait(?Send)]
-impl crate::network::http::session::HAsyncService for FileService {
-    async fn call<SE: Session>(&self, session: &mut SE) -> std::io::Result<()> {
-        const MIN_BYTES_ON_THE_FLY_SIZE: u64 = 1024;
-        const MAX_BYTES_ON_THE_FLY_SIZE: u64 = 512 * 1024; // 512 KB
-        const H2_STREAM_THRESHOLD: u64 = 128 * 1024; // 128 KB
-        const H2_STREAM_CHUNK_SIZE: usize = 64 * 1024; // 64 KB
+impl crate::network::http::session::HAsyncService<crate::network::http::h2_session::H2Session>
+    for FileService
+{
+    async fn call(
+        &self,
+        session: &mut crate::network::http::h2_session::H2Session,
+    ) -> std::io::Result<()> {
+        alt_svc(session);
+        if let Err(e) = crate::network::http::file::serve_h2(
+            session,
+            &std::path::PathBuf::from(file!()),
+            get_cache(),
+            &ASYNC_ENCODINGS,
+            MIN_MAX_ON_THE_FLY_SIZE,
+            H2_STREAM_THRESHOLD_AND_CHUNK,
+            ("inline", true),
+        )
+        .await
+        {
+            tracing::error!("H2 FileService failed: {e}");
+            return session
+                .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(bytes::Bytes::new())
+                .eom();
+        };
+        Ok(())
+    }
+}
 
-        if session.req_http_version() == http::Version::HTTP_3 {
-            #[cfg(all(feature = "net-h3-server", target_os = "linux"))]
-            if let Err(e) = crate::network::http::file::serve_h3(
-                session,
-                &std::path::PathBuf::from(file!()),
-                get_cache(),
-                &[
-                    EncodingType::Zstd { level: 3 },
-                    EncodingType::Br {
-                        buffer_size: 4096,
-                        quality: 4,
-                        lgwindow: 19,
-                    },
-                    EncodingType::Gzip { level: 4 },
-                    EncodingType::None,
-                ],
-                (MIN_BYTES_ON_THE_FLY_SIZE, MAX_BYTES_ON_THE_FLY_SIZE),
-                (H2_STREAM_THRESHOLD, H2_STREAM_CHUNK_SIZE),
-            )
-            .await
-            {
-                tracing::error!("H3 FileService failed: {e}");
-                return session
-                    .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(bytes::Bytes::new())
-                    .eom_async()
-                    .await;
-            };
-        } else if session.req_http_version() == http::Version::HTTP_2 {
-            let _ = session.header(
-                http::header::ALT_SVC,
-                http::HeaderValue::from_static("h3=\":8082\"; ma=86400"),
-            );
+#[cfg(feature = "net-h2-server")]
+#[async_trait::async_trait(?Send)]
+impl<'a>
+    crate::network::http::session::HAsyncService<
+        crate::network::http::h1_session_async::H1SessionAsync<'a>,
+    > for FileService
+{
+    async fn call(
+        &self,
+        session: &mut crate::network::http::h1_session_async::H1SessionAsync<'a>,
+    ) -> std::io::Result<()> {
+        alt_svc(session);
+        if let Err(e) = crate::network::http::file::serve_h1_async(
+            session,
+            &std::path::PathBuf::from(file!()),
+            get_cache(),
+            &ASYNC_ENCODINGS,
+            MIN_MAX_ON_THE_FLY_SIZE,
+            H2_STREAM_THRESHOLD_AND_CHUNK,
+            ("inline", true),
+        )
+        .await
+        {
+            tracing::error!("H1 FileService failed: {e}");
+            return session
+                .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(bytes::Bytes::new())
+                .eom_async()
+                .await;
+        };
+        Ok(())
+    }
+}
 
-            #[cfg(feature = "net-h2-server")]
-            if let Err(e) = crate::network::http::file::serve_h2(
-                session,
-                &std::path::PathBuf::from(file!()),
-                get_cache(),
-                &[
-                    EncodingType::Zstd { level: 3 },
-                    EncodingType::Br {
-                        buffer_size: 4096,
-                        quality: 4,
-                        lgwindow: 19,
-                    },
-                    EncodingType::Gzip { level: 4 },
-                    EncodingType::None,
-                ],
-                (MIN_BYTES_ON_THE_FLY_SIZE, MAX_BYTES_ON_THE_FLY_SIZE),
-                (H2_STREAM_THRESHOLD, H2_STREAM_CHUNK_SIZE),
-                ("inline", true),
-            )
-            .await
-            {
-                tracing::error!("H2 FileService failed: {e}");
-                return session
-                    .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(bytes::Bytes::new())
-                    .eom();
-            };
-        } else {
-            let _ = session.header(
-                http::header::ALT_SVC,
-                http::HeaderValue::from_static("h3=\":8082\"; ma=86400"),
-            );
-
-            #[cfg(feature = "net-h2-server")]
-            if let Err(e) = crate::network::http::file::serve_h1_async(
-                session,
-                &std::path::PathBuf::from(file!()),
-                get_cache(),
-                &[
-                    EncodingType::Zstd { level: 3 },
-                    EncodingType::Br {
-                        buffer_size: 4096,
-                        quality: 4,
-                        lgwindow: 19,
-                    },
-                    EncodingType::Gzip { level: 4 },
-                    EncodingType::None,
-                ],
-                (MIN_BYTES_ON_THE_FLY_SIZE, MAX_BYTES_ON_THE_FLY_SIZE),
-                (H2_STREAM_THRESHOLD, H2_STREAM_CHUNK_SIZE),
-                ("inline", true),
-            )
-            .await
-            {
-                tracing::error!("H2 FileService failed: {e}");
-                return session
-                    .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(bytes::Bytes::new())
-                    .eom();
-            };
-        }
+#[cfg(all(feature = "net-h3-server", target_os = "linux"))]
+#[async_trait::async_trait(?Send)]
+impl crate::network::http::session::HAsyncService<crate::network::http::h3_session::H3Session>
+    for FileService
+{
+    async fn call(
+        &self,
+        session: &mut crate::network::http::h3_session::H3Session,
+    ) -> std::io::Result<()> {
+        if let Err(e) = crate::network::http::file::serve_h3(
+            session,
+            &std::path::PathBuf::from(file!()),
+            get_cache(),
+            &ASYNC_ENCODINGS,
+            MIN_MAX_ON_THE_FLY_SIZE,
+            H2_STREAM_THRESHOLD_AND_CHUNK,
+            ("inline", true),
+        )
+        .await
+        {
+            tracing::error!("H3 FileService failed: {e}");
+            return session
+                .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(bytes::Bytes::new())
+                .eom_async()
+                .await;
+        };
         Ok(())
     }
 }

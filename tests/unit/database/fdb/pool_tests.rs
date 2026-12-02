@@ -260,7 +260,7 @@ fn test_fdb_run_transaction_set_and_get() {
     {
         // set
         let tr = FDBTransaction::new(&lease).expect("new transaction failed");
-        tr.set(key, value);
+        tr.set(key, value).expect("set");
         tr.commit_blocking().expect("commit failed");
     }
 
@@ -295,7 +295,7 @@ fn test_fdb_run_transaction_set_and_get_with_run() {
 
     // set
     crate::database::fdb::trans::run(&lease, |tr| {
-        tr.set(key, value);
+        tr.set(key, value)?;
         Ok(crate::database::fdb::trans::FDBTransactionOutcome::Ok(()))
     })
     .expect("commit failed");
@@ -352,7 +352,7 @@ fn test_fdb_run_transaction_retries_on_conflict_increment() {
     {
         let lease = pool.try_loan().expect("acquire init lease");
         trans::run(&lease, |tr| {
-            tr.set(key.as_bytes(), b"0");
+            tr.set(key.as_bytes(), b"0")?;
             Ok(FDBTransactionOutcome::Ok(()))
         })
         .expect("init commit failed");
@@ -380,7 +380,7 @@ fn test_fdb_run_transaction_retries_on_conflict_increment() {
 
             let n = std::str::from_utf8(&cur).unwrap().parse::<u64>().unwrap();
             let next = (n + 1).to_string();
-            tr.set(key_a.as_bytes(), next.as_bytes());
+            tr.set(key_a.as_bytes(), next.as_bytes())?;
 
             Ok(FDBTransactionOutcome::Ok(()))
         })
@@ -403,7 +403,7 @@ fn test_fdb_run_transaction_retries_on_conflict_increment() {
 
             let n = std::str::from_utf8(&cur).unwrap().parse::<u64>().unwrap();
             let next = (n + 1).to_string();
-            tr.set(key_b.as_bytes(), next.as_bytes());
+            tr.set(key_b.as_bytes(), next.as_bytes())?;
 
             Ok(FDBTransactionOutcome::Ok(()))
         })
@@ -479,7 +479,7 @@ fn test_fdb_run_transaction_retry_branch_is_executed() {
             return Ok(FDBTransactionOutcome::Retry(RETRYABLE_CODE));
         }
 
-        tr.set(key.as_bytes(), value);
+        tr.set(key.as_bytes(), value)?;
         Ok(FDBTransactionOutcome::Ok(()))
     });
 

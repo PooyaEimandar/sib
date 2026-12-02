@@ -51,10 +51,6 @@ pub struct Frame {
     pub mask_key: [u8; 4],
 }
 
-fn io_other(msg: impl Into<String>) -> io::Error {
-    io::Error::other(msg.into())
-}
-
 /// HTTP/1.1 Upgrade: compute Sec-WebSocket-Accept from Sec-WebSocket-Key.
 pub(crate) fn sec_websocket_accept(key: &str) -> io::Result<String> {
     // GUID defined by RFC6455
@@ -81,17 +77,20 @@ pub(crate) fn is_h1_ws_upgrade(method: &http::Method, headers: &HeaderMap) -> bo
         .map(|v| v.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false);
 
+    // "Upgrade", "keep-alive, Upgrade", or the token in a later Connection line.
     let conn_ok = headers
-        .get(http::header::CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            // RFC allows: "Upgrade" or "keep-alive, Upgrade" etc
-            v.split(',')
-                .any(|p| p.trim().eq_ignore_ascii_case("upgrade"))
-        })
-        .unwrap_or(false);
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|p| p.trim().eq_ignore_ascii_case("upgrade"));
 
-    let key_ok = headers.contains_key("sec-websocket-key");
+    // RFC 6455 section 4.1: base64 of a 16-byte nonce, sent exactly once.
+    let mut keys = headers.get_all(http::header::SEC_WEBSOCKET_KEY).iter();
+    let key_ok = match (keys.next(), keys.next()) {
+        (Some(key), None) => is_valid_ws_key(key.as_bytes()),
+        _ => false,
+    };
 
     let ver_ok = headers
         .get("sec-websocket-version")
@@ -100,6 +99,16 @@ pub(crate) fn is_h1_ws_upgrade(method: &http::Method, headers: &HeaderMap) -> bo
         .unwrap_or(false);
 
     upgrade_ok && conn_ok && key_ok && ver_ok
+}
+
+/// Whether `key` is a valid Sec-WebSocket-Key: padded base64 of exactly 16 bytes.
+fn is_valid_ws_key(key: &[u8]) -> bool {
+    let key = key.trim_ascii();
+    // 16 bytes encode to 22 characters plus "==".
+    key.len() == 24
+        && base64::engine::general_purpose::STANDARD
+            .decode(key)
+            .is_ok_and(|nonce| nonce.len() == 16)
 }
 
 /// The `Sec-WebSocket-Protocol` value to send back: the first subprotocol the
@@ -401,7 +410,7 @@ impl MessageAssembler {
     }
 
     #[cfg(feature = "net-h1-server")]
-    pub fn read<S: crate::network::http::session::Session>(
+    pub fn read<S: crate::network::http::session::WsSession>(
         &mut self,
         session: &mut S,
     ) -> io::Result<(OpCode, Bytes)> {
@@ -423,7 +432,7 @@ impl MessageAssembler {
     }
 
     #[cfg(feature = "net-h2-server")]
-    pub async fn read_async<S: crate::network::http::session::Session>(
+    pub async fn read_async<S: crate::network::http::session::WsSessionAsync>(
         &mut self,
         session: &mut S,
     ) -> io::Result<(OpCode, Bytes)> {
@@ -521,15 +530,22 @@ where
 
         // Pull more bytes (reuse a stack buffer, no heap vec allocation per read)
         let mut tmp = [0u8; 8 * 1024];
-        let n = match partial_timeout {
+        // A limit too large to add to the clock means no limit.
+        let stall_deadline = match partial_timeout {
             Some(limit) if !scratch.is_empty() => {
-                let deadline = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + limit);
-                tokio::time::timeout_at(deadline, io.read(&mut tmp))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "WebSocket frame stalled")
-                    })??
+                if deadline.is_none() {
+                    deadline = tokio::time::Instant::now().checked_add(limit);
+                }
+                deadline
             }
+            _ => None,
+        };
+        let n = match stall_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, io.read(&mut tmp))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "WebSocket frame stalled")
+                })??,
             _ => io.read(&mut tmp).await?,
         };
         if n == 0 {
@@ -539,7 +555,7 @@ where
 
         // Hard cap scratch to avoid memory blow-ups
         if scratch.len() > max_frame.saturating_add(64 * 1024) {
-            return Err(io_other("ws buffered data too large"));
+            return Err(io::Error::other("ws buffered data too large"));
         }
     }
 }

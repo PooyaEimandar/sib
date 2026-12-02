@@ -37,6 +37,8 @@ pub struct H1Config {
     /// listener; a connection over the limit is closed at once.
     pub max_sessions: usize,
     pub sni: bool,
+    /// Stack size of the accept coroutine and of every connection coroutine;
+    /// zero falls back to 512 KiB.
     pub stack_size: usize,
 }
 
@@ -102,6 +104,20 @@ impl AcceptBackoff {
         let delay = self.next_delay();
         error!("Accept error: {error}; retrying in {delay:?}");
         may::coroutine::sleep(delay);
+    }
+}
+
+/// Log why an HTTP/1.1 connection ended in an error. What a client causes
+/// (resets, timeouts, malformed input) goes to debug, anything else to warn.
+#[cfg(feature = "net-h1-server")]
+fn log_h1_conn_error(what: &str, peer_addr: &std::net::SocketAddr, e: &std::io::Error) {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | TimedOut
+        | WouldBlock | NotConnected | InvalidData => {
+            tracing::debug!("{what} from {peer_addr} ended: {e}");
+        }
+        _ => tracing::warn!("{what} from {peer_addr} ended: {e}"),
     }
 }
 
@@ -191,19 +207,29 @@ pub struct H2Config {
     pub client_ca_pem: Option<Vec<u8>>,
     /// Advertise extended CONNECT (RFC 8441, SETTINGS_ENABLE_CONNECT_PROTOCOL).
     /// Handlers then receive CONNECT requests with a `:protocol`. The built-in
-    /// WebSocket API (`ws_*`) serves WebSockets only over HTTP/1.1, and browsers
+    /// WebSocket API (`WsSessionAsync`) serves WebSockets only over HTTP/1.1
+    /// (`H1SessionAsync`), and browsers
     /// that see this setting may open their WebSockets over HTTP/2 instead, so
     /// leave it off unless your handlers serve extended CONNECT themselves.
     pub enable_connect_protocol: bool,
+    /// Receive window shared by all streams of a connection. Keep it several
+    /// times `initial_window_size`, or one stream whose handler does not read
+    /// its upload stalls every other stream of the connection.
     pub initial_connection_window_size: u32,
+    /// Receive window of each stream.
     pub initial_window_size: u32,
     /// Bounds the TLS and HTTP/2 handshakes and each HTTP/1.1 request head, and
     /// closes a connection that cannot make progress for this long: a write
     /// that stalls, or a read while the connection is idle. An HTTP/2
     /// connection with a live stream, and an upgraded WebSocket between
     /// messages, are not idle; a WebSocket frame that stalls part way still is.
+    /// An HTTP/1.1 request body must arrive within this long plus one second
+    /// per 8 KiB. Zero disables these limits.
     pub io_timeout: std::time::Duration,
     pub keep_alive: bool, // for h1 over h2 compatibility
+    /// Streams a client may open at once on one connection. It also caps the
+    /// connection's running handlers: a stream reset by the client keeps its
+    /// handler's slot until the handler stops.
     pub max_concurrent_streams: u32,
     pub max_frame_size: u32,
     pub max_header_list_size: u32,
@@ -223,11 +249,11 @@ impl Default for H2Config {
             backlog: 512,
             client_ca_pem: None,
             enable_connect_protocol: false,
-            initial_connection_window_size: 64 * 1024,
+            initial_connection_window_size: 1024 * 1024,
             initial_window_size: 256 * 1024,
             io_timeout: std::time::Duration::from_secs(60),
             keep_alive: true,
-            max_concurrent_streams: 4096,
+            max_concurrent_streams: 256,
             max_frame_size: 32 * 1024,
             max_header_list_size: 32 * 1024,
             max_request_body_bytes: super::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -243,20 +269,26 @@ pub struct H3Config {
     pub backlog: usize,
     pub client_ca_pem: Option<Vec<u8>>,
     /// Advertise extended CONNECT (RFC 9220). Handlers then receive CONNECT
-    /// requests with a `:protocol`; the built-in WebSocket API (`ws_*`) is not
-    /// served over HTTP/3, so leave this off unless your handlers serve them.
+    /// requests with a `:protocol`; `H3Session` has no built-in WebSocket API,
+    /// so leave this off unless your handlers serve them.
     pub enable_connect_protocol: bool,
     /// Bounds the HTTP/3 handshake and each request head, and closes a
     /// connection that has had no live request for this long (QUIC keep-alive
-    /// alone would keep it open forever). Zero disables these limits.
+    /// alone would keep it open forever). Each response send (head, data,
+    /// finish) that the peer's flow control holds up for this long resets the
+    /// stream. Zero disables these limits.
     pub io_timeout: std::time::Duration,
     /// QUIC keep-alive. It keeps the transport from hitting `max_idle_timeout`;
     /// `io_timeout` still closes a connection without requests.
     pub keep_alive_interval: std::time::Duration,
     pub max_concurrent_bidi_streams: u32,
     pub max_concurrent_uni_streams: u32,
+    /// Largest request header section accepted (SETTINGS_MAX_FIELD_SECTION_SIZE),
+    /// counted as in RFC 9114 section 4.2.2.
+    pub max_field_section_size: u64,
     pub max_idle_timeout: std::time::Duration,
-    /// Largest request body `req_body_async` returns.
+    /// Largest request body `req_body_async` returns. A handler that fails
+    /// with `RequestBodyTooLarge` before it responds gets a 413 sent for it.
     pub max_request_body_bytes: usize,
     pub max_sessions: u64,
     pub num_of_shards: usize,
@@ -275,6 +307,7 @@ impl Default for H3Config {
             keep_alive_interval: std::time::Duration::from_secs(10),
             max_concurrent_bidi_streams: 1024,
             max_concurrent_uni_streams: 256,
+            max_field_section_size: 32 * 1024,
             max_idle_timeout: std::time::Duration::from_secs(20),
             max_request_body_bytes: super::session::DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_sessions: 1024,
@@ -506,6 +539,7 @@ fn h3_limits(h3_cfg: &H3Config) -> crate::network::http::h3_server::H3Limits {
     crate::network::http::h3_server::H3Limits {
         io_timeout: h3_cfg.io_timeout,
         max_request_body_bytes: h3_cfg.max_request_body_bytes,
+        max_field_section_size: h3_cfg.max_field_section_size,
         enable_connect_protocol: h3_cfg.enable_connect_protocol,
     }
 }
@@ -563,7 +597,13 @@ async fn serve_h2_listener<F: HFactory>(
     h2_cfg: std::sync::Arc<H2Config>,
     shard_id: usize,
     shutdown_shard: tokio_util::sync::CancellationToken,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    F::HAsyncService: crate::network::http::session::HAsyncService<crate::network::http::h2_session::H2Session>
+        + for<'a> crate::network::http::session::HAsyncService<
+            crate::network::http::h1_session_async::H1SessionAsync<'a>,
+        >,
+{
     use std::sync::Arc;
     use tokio::{io::AsyncWriteExt, sync::Semaphore};
     // Local helper (shareable across threads/tasks)
@@ -585,6 +625,7 @@ async fn serve_h2_listener<F: HFactory>(
 
     let sem = Arc::new(Semaphore::new(h2_cfg.max_sessions as usize));
     let local = tokio::task::LocalSet::new();
+    let mut backoff = crate::network::http::h2_server::AcceptBackoff::default();
 
     local
         .run_until(async move {
@@ -598,9 +639,15 @@ async fn serve_h2_listener<F: HFactory>(
                 };
 
                 let (mut stream, peer_addr) = match accept_res {
-                    Ok(x) => x,
+                    Ok(x) => {
+                        backoff.succeeded();
+                        x
+                    }
                     Err(e) => {
-                        error!("accept error (shard {shard_id}): {e}");
+                        tokio::select! {
+                            _ = shutdown_shard.cancelled() => return Ok(()),
+                            _ = backoff.failed(&e) => {}
+                        }
                         continue;
                     }
                 };
@@ -629,7 +676,14 @@ async fn serve_h2_listener<F: HFactory>(
                     let Some(tls_acceptor) = tls_acceptor else {
                         let service = factory.async_service(shard_id);
                         if let Err(error) = crate::network::http::h2_server::serve_h1(
-                            stream, service, &h2_cfg_cloned, peer_ip, shutdown_shard_cloned).await {
+                            stream,
+                            service,
+                            &h2_cfg_cloned,
+                            peer_ip,
+                            shutdown_shard_cloned,
+                        )
+                        .await
+                        {
                             tracing::debug!("HTTP/1 connection ended: {error}");
                         }
                         return;
@@ -648,7 +702,13 @@ async fn serve_h2_listener<F: HFactory>(
                             let Some(s) = stream_opt.take() else {
                                 return Err(std::io::Error::other("TCP stream already taken"));
                             };
-                            tokio::time::timeout(h2_cfg_cloned.io_timeout, tls_acceptor.accept(s)).await?
+                            let limit = crate::network::http::h2_server::io_limit(&h2_cfg_cloned);
+                            crate::network::http::h2_server::within(limit, tls_acceptor.accept(s))
+                                .await
+                                .unwrap_or_else(|| Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "TLS handshake timed out",
+                                )))
                         } => r
                     };
 
@@ -798,7 +858,10 @@ async fn serve_wt_endpoint<F: HFactory>(
     wt_cfg: std::sync::Arc<crate::network::http::wt::WTConfig>,
     shard_id: usize,
     shutdown: tokio_util::sync::CancellationToken,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    F::WtService: crate::network::http::wt::WtService,
+{
     use std::sync::Arc;
     use tokio::sync::Semaphore;
     tracing::info!(
@@ -890,18 +953,34 @@ async fn serve_wt_endpoint<F: HFactory>(
     Ok(())
 }
 
+/// Creates the services a server runs, and starts servers with them.
+///
+/// The associated service types carry no bound of their own: each `start_*`
+/// and `serve_*` function requires what it runs them on, so a service that
+/// uses a capability some session of that server lacks fails to compile where
+/// it is started.
+///
+/// | Function | Requires |
+/// |---|---|
+/// | `start_h1`, `start_h1_tls` | `Service: for<'a> HService<H1Session<'a>>` |
+/// | `start_h2_tls`, `serve_h2_tls`, `serve_http1` | `HAsyncService: HAsyncService<H2Session> + for<'a> HAsyncService<H1SessionAsync<'a>>` |
+/// | `start_h3_tls` | `HAsyncService: HAsyncService<H3Session>` |
+/// | `start_wt_tls`, `serve_wt_tls` | `WtService: WtService` |
 pub trait HFactory: Send + Sync + Sized + 'static {
+    /// The blocking service of the `may` HTTP/1.1 server.
     #[cfg(feature = "net-h1-server")]
-    type Service: crate::network::http::session::HService + Send;
+    type Service: Send;
 
+    /// The async service of the HTTP/2 (with its HTTP/1.1 side) and HTTP/3 servers.
     #[cfg(any(
         feature = "net-h2-server",
         all(feature = "net-h3-server", target_os = "linux")
     ))]
-    type HAsyncService: crate::network::http::session::HAsyncService + Send;
+    type HAsyncService: Send;
 
+    /// The service of the WebTransport server.
     #[cfg(feature = "net-wt-server")]
-    type WtService: crate::network::http::wt::WtService + Send;
+    type WtService: Send;
 
     // create a new http service for each connection
     #[cfg(feature = "net-h1-server")]
@@ -917,6 +996,16 @@ pub trait HFactory: Send + Sync + Sized + 'static {
     // create a new webtransport service for each connection
     #[cfg(feature = "net-wt-server")]
     fn wt_service(&self, id: usize) -> Self::WtService;
+
+    /// Every `start_*` and `serve_*` function calls this once with the
+    /// address it is about to serve on, before accepting anything, and fails
+    /// to start if it returns an error. A factory overrides it to refuse
+    /// addresses it is unsafe on (for example a public address with no
+    /// authentication configured) or to start work that lives as long as the
+    /// server. The default accepts any address and does nothing.
+    fn on_start(&self, _addr: std::net::SocketAddr) -> std::io::Result<()> {
+        Ok(())
+    }
 
     /// Serve HTTP/2 and HTTP/1.1 (including WebSocket upgrades) on the caller's Tokio runtime.
     ///
@@ -936,7 +1025,15 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         chain_cert_key: (Option<&[u8]>, &[u8], &[u8]),
         h2_cfg: H2Config,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::HAsyncService: crate::network::http::session::HAsyncService<
+                crate::network::http::h2_session::H2Session,
+            > + for<'a> crate::network::http::session::HAsyncService<
+                crate::network::http::h1_session_async::H1SessionAsync<'a>,
+            >,
+    {
+        self.on_start(listener.local_addr()?)?;
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(make_rustls_config(
             &chain_cert_key,
             h2_cfg.alpn_protocols.clone(),
@@ -966,7 +1063,15 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         listener: tokio::net::TcpListener,
         config: H2Config,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::HAsyncService: crate::network::http::session::HAsyncService<
+                crate::network::http::h2_session::H2Session,
+            > + for<'a> crate::network::http::session::HAsyncService<
+                crate::network::http::h1_session_async::H1SessionAsync<'a>,
+            >,
+    {
+        self.on_start(listener.local_addr()?)?;
         serve_h2_listener(
             std::sync::Arc::new(self),
             listener,
@@ -991,7 +1096,11 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         chain_cert_key: (&[u8], &[u8]),
         wt_cfg: crate::network::http::wt::WTConfig,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::WtService: crate::network::http::wt::WtService,
+    {
+        self.on_start(socket.local_addr()?)?;
         let identity = make_wt_identity(chain_cert_key)?;
         let config = wtransport::ServerConfig::builder()
             .with_bind_socket(socket)
@@ -1015,7 +1124,12 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         self,
         addr: L,
         cfg: H1Config,
-    ) -> std::io::Result<may::coroutine::JoinHandle<()>> {
+    ) -> std::io::Result<may::coroutine::JoinHandle<()>>
+    where
+        Self::Service: for<'a> crate::network::http::session::HService<
+                crate::network::http::h1_session::H1Session<'a>,
+            >,
+    {
         let stacksize = if cfg.stack_size > 0 {
             cfg.stack_size
         } else {
@@ -1023,6 +1137,8 @@ pub trait HFactory: Send + Sync + Sized + 'static {
             512 * 1024
         };
         let listener = may::net::TcpListener::bind(addr)?;
+        self.on_start(listener.local_addr()?)?;
+        super::date::start_date_ticker();
         may::go!(
             may::coroutine::Builder::new()
                 .name("Sib_H1_Factory".to_owned())
@@ -1073,11 +1189,13 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                     let _ = stream.set_read_timeout(Some(cfg.io_timeout));
                     let _ = stream.set_write_timeout(Some(cfg.io_timeout));
                     let service = self.service(id);
-                    let builder = may::coroutine::Builder::new().id(may_worker_for(id));
+                    let builder = may::coroutine::Builder::new()
+                        .id(may_worker_for(id))
+                        .stack_size(stacksize);
                     let spawned = may::go!(builder, move || {
                         let _slot = slot;
                         if let Err(e) = serve(&mut stream, &peer_addr.ip(), service, limits) {
-                            error!("service err = {e:?}");
+                            log_h1_conn_error("h1 connection", &peer_addr, &e);
                             stream.shutdown(std::net::Shutdown::Both).ok();
                         }
                     });
@@ -1095,7 +1213,12 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         addr: L,
         chain_cert_key: (Option<&[u8]>, &[u8], &[u8]),
         cfg: H1Config,
-    ) -> std::io::Result<may::coroutine::JoinHandle<()>> {
+    ) -> std::io::Result<may::coroutine::JoinHandle<()>>
+    where
+        Self::Service: for<'a> crate::network::http::session::HService<
+                crate::network::http::h1_session::H1Session<'a>,
+            >,
+    {
         use std::net::Shutdown;
 
         let tls_acceptor = std::sync::Arc::new(make_h1_tls_acceptor(&chain_cert_key, &cfg)?);
@@ -1109,6 +1232,8 @@ pub trait HFactory: Send + Sync + Sized + 'static {
             512 * 1024
         };
         let listener = may::net::TcpListener::bind(addr)?;
+        self.on_start(listener.local_addr()?)?;
+        super::date::start_date_ticker();
 
         may::go!(
             may::coroutine::Builder::new()
@@ -1157,7 +1282,9 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                     #[cfg(windows)]
                     let id = stream.as_raw_socket() as usize;
 
-                    let builder = may::coroutine::Builder::new().id(may_worker_for(id));
+                    let builder = may::coroutine::Builder::new()
+                        .id(may_worker_for(id))
+                        .stack_size(stacksize);
                     let service = self.service(id);
                     let stream_cloned = stream.try_clone();
                     let tls_acceptor_cloned = tls_acceptor.clone();
@@ -1166,7 +1293,8 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                         let _slot = slot;
                         // The whole handshake, not each read of it, must finish
                         // within io_timeout, or a slow client holds the slot.
-                        let deadline = io_timeout.map(|t| std::time::Instant::now() + t);
+                        let deadline =
+                            io_timeout.and_then(|t| std::time::Instant::now().checked_add(t));
                         let stream = DeadlineStream::new(stream, deadline, io_timeout);
                         match tls_acceptor_cloned.accept(stream) {
                             Ok(mut tls_stream) => {
@@ -1175,11 +1303,12 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                                     serve_tls(&mut tls_stream, &peer_addr.ip(), service, limits)
                                 {
                                     tls_stream.get_mut().tcp().shutdown(Shutdown::Both).ok();
-                                    error!("serve_tls failed with error: {e} from {peer_addr}");
+                                    log_h1_conn_error("h1 TLS connection", &peer_addr, &e);
                                 }
                             }
                             Err(e) => {
-                                error!("TLS handshake failed {e} from {peer_addr}");
+                                // Scanners and clients that go away cause most of these.
+                                tracing::debug!("TLS handshake failed {e} from {peer_addr}");
                                 match stream_cloned {
                                     Ok(stream_owned) => {
                                         stream_owned.shutdown(Shutdown::Both).ok();
@@ -1214,9 +1343,17 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         chain_cert_key: (Option<&[u8]>, &[u8], &[u8]),
         h2_cfg: H2Config,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::HAsyncService: crate::network::http::session::HAsyncService<
+                crate::network::http::h2_session::H2Session,
+            > + for<'a> crate::network::http::session::HAsyncService<
+                crate::network::http::h1_session_async::H1SessionAsync<'a>,
+            >,
+    {
         // get socket address
         let socket_addr = resolve_addr!(addr)?;
+        self.on_start(socket_addr)?;
 
         // create tls acceptor
         let tls_acceptor =
@@ -1259,21 +1396,31 @@ pub trait HFactory: Send + Sync + Sized + 'static {
 
                 // Per-shard session limiter
                 let sem = std::rc::Rc::new(glommio::sync::Semaphore::new(h2_cfg.max_sessions));
+                let mut backoff = crate::network::http::h2_server::AcceptBackoff::default();
 
                 loop {
-                    // Graceful shutdown: stop accepting once cancelled. (Takes effect
-                    // between connections; a shard blocked in accept() exits on the next
-                    // one — matches the tokio variant's shutdown parameter.)
-                    if shutdown.is_cancelled() {
+                    // Graceful shutdown: stop accepting once cancelled, even while
+                    // waiting in accept(), as the tokio variant does. Live
+                    // connections see the same token and end too.
+                    let accepted = futures_lite::future::or(
+                        async {
+                            shutdown.cancelled().await;
+                            None
+                        },
+                        async { Some(listener.accept().await) },
+                    )
+                    .await;
+                    let Some(accepted) = accepted else {
                         tracing::info!("Shard {shard_id} shutting down (cancelled)");
                         break;
-                    }
-
-                    // Accept from listener
-                    let stream = match listener.accept().await {
-                        Ok(s) => s,
+                    };
+                    let stream = match accepted {
+                        Ok(s) => {
+                            backoff.succeeded();
+                            s
+                        }
                         Err(e) => {
-                            error!("H2 accept got an error on shard {shard_id}: {e}");
+                            backoff.failed(&std::io::Error::other(e.to_string())).await;
                             continue;
                         }
                     };
@@ -1303,6 +1450,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                     let factory_cloned = std::sync::Arc::clone(&factory);
                     let h2_cfg_cloned = h2_cfg.clone();
                     let acceptor = tls_acceptor.clone();
+                    let shutdown_cloned = shutdown.clone();
 
                     glommio::spawn_local({
                         async move {
@@ -1311,18 +1459,17 @@ pub trait HFactory: Send + Sync + Sized + 'static {
 
                             // Handshake off the accept loop and bounded, so a silent
                             // peer cannot stall the shard or hold its slot forever.
+                            use crate::network::http::h2_server::{io_limit, within};
                             let handshake =
-                                glommio::timer::timeout(h2_cfg_cloned.io_timeout, async {
-                                    acceptor
-                                        .accept(stream)
-                                        .await
-                                        .map_err(glommio::GlommioError::IoError)
-                                })
-                                .await;
+                                within(io_limit(&h2_cfg_cloned), acceptor.accept(stream)).await;
                             let tls_stream = match handshake {
-                                Ok(s) => s,
-                                Err(e) => {
+                                Some(Ok(s)) => s,
+                                Some(Err(e)) => {
                                     error!("H2 TLS handshake error (shard {shard_id}): {e}");
+                                    return;
+                                }
+                                None => {
+                                    error!("H2 TLS handshake timed out (shard {shard_id})");
                                     return;
                                 }
                             };
@@ -1338,8 +1485,14 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                                 Some("h2") => {
                                     use crate::network::http::h2_server::serve_h2;
                                     let service = factory_cloned.async_service(shard_id);
-                                    if let Err(e) =
-                                        serve_h2(tls_stream, service, &h2_cfg_cloned, peer_ip).await
+                                    if let Err(e) = serve_h2(
+                                        tls_stream,
+                                        service,
+                                        &h2_cfg_cloned,
+                                        peer_ip,
+                                        shutdown_cloned,
+                                    )
+                                    .await
                                     {
                                         error!("h2 serve error (shard {shard_id}): {e}");
                                     }
@@ -1380,12 +1533,20 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         chain_cert_key: (Option<&[u8]>, &[u8], &[u8]),
         h2_cfg: H2Config,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::HAsyncService: crate::network::http::session::HAsyncService<
+                crate::network::http::h2_session::H2Session,
+            > + for<'a> crate::network::http::session::HAsyncService<
+                crate::network::http::h1_session_async::H1SessionAsync<'a>,
+            >,
+    {
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
         // Resolve bind address once
         let socket_addr = resolve_addr!(addr)?;
+        self.on_start(socket_addr)?;
 
         // Shared TLS acceptor
         let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(make_rustls_config(
@@ -1482,9 +1643,15 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         addr: L,
         chain_cert_key: (Option<&[u8]>, &[u8], &[u8]),
         h3_cfg: H3Config,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::HAsyncService: crate::network::http::session::HAsyncService<
+                crate::network::http::h3_session::H3Session,
+            >,
+    {
         let server = make_quinn_server(&chain_cert_key, &h3_cfg)?;
         let socket_addr = resolve_addr!(addr)?;
+        self.on_start(socket_addr)?;
         let factory = std::sync::Arc::new(self);
 
         glommio::LocalExecutorPoolBuilder::new(glommio::PoolPlacement::MaxSpread(
@@ -1584,13 +1751,19 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         addr: L,
         chain_cert_key: (Option<&[u8]>, &[u8], &[u8]),
         h3_cfg: H3Config,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::HAsyncService: crate::network::http::session::HAsyncService<
+                crate::network::http::h3_session::H3Session,
+            >,
+    {
         use std::sync::Arc;
         use tokio::sync::Semaphore;
         use tracing::{info, warn};
 
         let server = make_quinn_server(&chain_cert_key, &h3_cfg)?;
         let socket_addr = resolve_addr!(addr)?;
+        self.on_start(socket_addr)?;
 
         let factory = Arc::new(self);
         let h3_cfg_arc = Arc::new(h3_cfg);
@@ -1735,7 +1908,10 @@ pub trait HFactory: Send + Sync + Sized + 'static {
         chain_cert_key: (&[u8], &[u8]),
         wt_cfg: crate::network::http::wt::WTConfig,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        Self::WtService: crate::network::http::wt::WtService,
+    {
         use std::sync::Arc;
 
         let identity = make_wt_identity(chain_cert_key)?;
@@ -1750,6 +1926,7 @@ pub trait HFactory: Send + Sync + Sized + 'static {
                 ));
             }
         };
+        self.on_start(bind)?;
 
         wt_cfg.transport_config()?;
         if wt_cfg.num_of_shards > 1 {
@@ -1795,47 +1972,47 @@ pub trait HFactory: Send + Sync + Sized + 'static {
     feature = "net-h2-server",
     all(feature = "net-h3-server", target_os = "linux")
 ))]
-/// Parse an authority of the form:
+/// Parse an authority without userinfo (RFC 3986 `host [ ":" port ]`):
 /// - "example.com"
 /// - "example.com:8080"
 /// - "[::1]"
 /// - "[::1]:8443"
+///
+/// The host must be an IPv6 literal in brackets or a reg-name (letters,
+/// digits, `-._~!$&'()*+,;=` and `%`), and the port, if any, a number up to
+/// 65535; an empty port (`"example.com:"`) counts as none. Anything else,
+/// such as `"a@b"`, `"a/b"` or `"a:99999"`, is `None`.
 pub(crate) fn parse_authority(s: &str) -> Option<(String, Option<u16>)> {
-    if s.is_empty() {
-        return None;
+    fn port(digits: &str) -> Option<Option<u16>> {
+        if digits.is_empty() {
+            return Some(None);
+        }
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u16>().ok().map(Some)
     }
 
     let trim = s.trim();
-    if trim.is_empty() {
-        return None;
+    if let Some(bracketed) = trim.strip_prefix('[') {
+        let (host, rest) = bracketed.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = match rest {
+            "" => None,
+            _ => port(rest.strip_prefix(':')?)?,
+        };
+        return Some((host.to_string(), port));
     }
 
-    if trim.starts_with('[') {
-        let close = trim.find(']')?;
-        let host = &trim[1..close];
-        let rest = &trim[close + 1..];
-        if rest.is_empty() {
-            return Some((host.to_string(), None));
-        }
-        if let Some(port_str) = rest.strip_prefix(':')
-            && let Ok(p) = port_str.parse::<u16>()
-        {
-            return Some((host.to_string(), Some(p)));
-        }
+    let (host, port) = match trim.rsplit_once(':') {
+        Some((host, digits)) => (host, port(digits)?),
+        None => (trim, None),
+    };
+    let reg_name = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&b);
+    if host.is_empty() || !host.bytes().all(reg_name) {
         return None;
     }
-
-    if let Some(colon) = trim.rfind(':') {
-        let (h, p) = trim.split_at(colon);
-        let p = &p[1..];
-        if !p.is_empty()
-            && p.chars().all(|c| c.is_ascii_digit())
-            && let Ok(port) = p.parse::<u16>()
-        {
-            return Some((h.to_string(), Some(port)));
-        }
-    }
-    Some((trim.to_string(), None))
+    Some((host.to_string(), port))
 }
 
 #[cfg(test)]

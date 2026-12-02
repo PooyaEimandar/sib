@@ -273,6 +273,10 @@ fn test_ratelimit_h3_tls_server() {
     verify_cookie_flow(&client, &url, reqwest::Version::HTTP_3);
 }
 
+#[cfg(any(
+    feature = "net-h1-server",
+    all(feature = "net-h2-server", feature = "rt-tokio")
+))]
 fn assert_429_framing(wire: &[u8]) {
     let wire = std::str::from_utf8(wire).unwrap();
     let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
@@ -356,11 +360,10 @@ async fn async_429_has_correct_content_length() {
 struct Ok200;
 
 #[cfg(feature = "net-h1-server")]
-impl crate::network::http::session::HService for Ok200 {
-    fn call<S: crate::network::http::session::Session>(
-        &self,
-        session: &mut S,
-    ) -> std::io::Result<()> {
+impl<S: crate::network::http::session::BlockingSession> crate::network::http::session::HService<S>
+    for Ok200
+{
+    fn call(&self, session: &mut S) -> std::io::Result<()> {
         session
             .status_code(http::StatusCode::OK)
             .header_str("Content-Length", "0")?
@@ -729,4 +732,229 @@ fn client_ip_behind_a_trusted_proxy_ignores_forged_hops() {
         client_ip("198.51.100.1", "X-Forwarded-For: 6.6.6.6\r\n"),
         "198.51.100.1"
     );
+    // An IPv4-mapped peer is the same proxy, and is reported as IPv4.
+    assert_eq!(
+        client_ip("::ffff:10.0.0.2", "X-Forwarded-For: 203.0.113.7\r\n"),
+        "203.0.113.7"
+    );
+    assert_eq!(
+        client_ip(
+            "127.0.0.1",
+            "X-Forwarded-For: 203.0.113.7, ::ffff:10.0.0.2\r\n"
+        ),
+        "203.0.113.7"
+    );
+    assert_eq!(
+        client_ip("::ffff:198.51.100.1", "X-Forwarded-For: 6.6.6.6\r\n"),
+        "198.51.100.1"
+    );
+}
+
+#[test]
+fn ip_buckets_group_an_ipv6_prefix_and_unmap_ipv4() {
+    use crate::network::http::ratelimit::{DEFAULT_IPV6_PREFIX_LEN, ip_bucket};
+    let bucket = |ip: &str, len: u8| ip_bucket(ip.parse().unwrap(), len).to_string();
+
+    assert_eq!(
+        bucket("2001:db8:1:2:aaaa:bbbb:cccc:dddd", DEFAULT_IPV6_PREFIX_LEN),
+        "2001:db8:1:2::"
+    );
+    assert_eq!(bucket("2001:db8:1:2::1", 48), "2001:db8:1::");
+    assert_eq!(bucket("2001:db8:1:2::1", 128), "2001:db8:1:2::1");
+    assert_eq!(bucket("2001:db8:1:2::1", 200), "2001:db8:1:2::1");
+    assert_eq!(bucket("2001:db8:1:2::1", 0), "::");
+    assert_eq!(bucket("::ffff:192.0.2.9", 64), "192.0.2.9");
+    assert_eq!(bucket("192.0.2.9", 64), "192.0.2.9");
+}
+
+/// Serve one request from `peer` through a sync H1 session; return the response.
+#[cfg(feature = "net-h1-server")]
+fn serve_raw_from<Svc>(service: &RateLimitedService<Svc>, peer: &str, request: &[u8]) -> String
+where
+    Svc: for<'a> crate::network::http::session::HService<
+            crate::network::http::h1_session::H1Session<'a>,
+        >,
+{
+    use crate::network::http::{h1_session::new_session, session::HService};
+    let peer = peer.parse().unwrap();
+    let mut stream = std::io::Cursor::new(Vec::new());
+    let mut req = bytes::BytesMut::from(request);
+    let mut rsp = bytes::BytesMut::new();
+    let mut session = new_session(&mut stream, &peer, &mut req, &mut rsp)
+        .unwrap()
+        .unwrap();
+    service.call(&mut session).unwrap();
+    drop(session);
+    String::from_utf8(stream.into_inner()).unwrap()
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn rotating_addresses_within_an_ipv6_prefix_share_one_ip_bucket() {
+    use governor::Quota;
+    use nonzero_ext::nonzero;
+    let strict_ip = Arc::new(IpLimiter::keyed(
+        Quota::per_minute(nonzero!(1u32)).allow_burst(nonzero!(2u32)),
+    ));
+    let generous_user = Arc::new(UserLimiter::keyed(
+        Quota::per_second(nonzero!(1000u32)).allow_burst(nonzero!(1000u32)),
+    ));
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    let service = rate_limited(&generous_user, &strict_ip).without_rlid_cookie();
+    let statuses: Vec<_> = (1..=4)
+        .map(|i| serve_raw_from(&service, &format!("2001:db8::{i}"), request)[9..12].to_owned())
+        .collect();
+    assert_eq!(statuses, ["200", "200", "429", "429"]);
+    // Another /64 has a bucket of its own.
+    assert!(serve_raw_from(&service, "2001:db8:0:1::1", request).starts_with("HTTP/1.1 200 "));
+    // An IPv4-mapped peer shares its IPv4 address's bucket.
+    assert!(serve_raw_from(&service, "192.0.2.1", request).starts_with("HTTP/1.1 200 "));
+    assert!(serve_raw_from(&service, "::ffff:192.0.2.1", request).starts_with("HTTP/1.1 200 "));
+    assert!(serve_raw_from(&service, "192.0.2.1", request).starts_with("HTTP/1.1 429 "));
+
+    // Opting into per-address keys restores the old behaviour.
+    let per_address_ip = Arc::new(IpLimiter::keyed(
+        Quota::per_minute(nonzero!(1u32)).allow_burst(nonzero!(1u32)),
+    ));
+    let service = rate_limited(&generous_user, &per_address_ip)
+        .without_rlid_cookie()
+        .with_ipv6_prefix_len(128);
+    for i in 1..=3 {
+        let rsp = serve_raw_from(&service, &format!("2001:db8::{i}"), request);
+        assert!(rsp.starts_with("HTTP/1.1 200 "), "{rsp}");
+    }
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn cookieless_clients_mint_rlid_identities_within_a_per_ip_quota() {
+    use governor::Quota;
+    use nonzero_ext::nonzero;
+    let (ip, _) = build_test_limiters();
+    let generous_user = Arc::new(UserLimiter::keyed(
+        Quota::per_second(nonzero!(1000u32)).allow_burst(nonzero!(1000u32)),
+    ));
+    let mint = Arc::new(IpLimiter::keyed(
+        Quota::per_minute(nonzero!(1u32)).allow_burst(nonzero!(2u32)),
+    ));
+    let service = rate_limited(&generous_user, &ip).with_rlid_mint_limiter(mint);
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    let cookies: Vec<_> = (0..4)
+        .map(|_| {
+            let rsp = serve_raw_from(&service, "2001:db8::7", request);
+            assert!(rsp.starts_with("HTTP/1.1 200 "), "{rsp}");
+            header_value(&rsp, "set-cookie")
+        })
+        .collect();
+    assert!(cookies[0].is_some() && cookies[1].is_some(), "{cookies:?}");
+    // The quota is spent for the whole /64: no further fresh identities.
+    assert_eq!(cookies[2], None);
+    assert!(
+        header_value(
+            &serve_raw_from(&service, "2001:db8::8", request),
+            "set-cookie"
+        )
+        .is_none()
+    );
+    // Another address still gets one.
+    assert!(
+        header_value(
+            &serve_raw_from(&service, "192.0.2.1", request),
+            "set-cookie"
+        )
+        .is_some()
+    );
+
+    // A client holding a valid cookie is unaffected: it needs no new identity.
+    let cookie = cookies[0].as_deref().unwrap().split(';').next().unwrap();
+    let rsp = serve_raw_from(
+        &service,
+        "2001:db8::7",
+        format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+    );
+    assert!(rsp.starts_with("HTTP/1.1 200 "), "{rsp}");
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn services_built_from_one_signer_share_the_default_rlid_mint_quota() {
+    use crate::network::http::ratelimit::RLKey;
+    use governor::Quota;
+    use nonzero_ext::nonzero;
+    let (ip, _) = build_test_limiters();
+    let generous_user = Arc::new(UserLimiter::keyed(
+        Quota::per_second(nonzero!(1000u32)).allow_burst(nonzero!(1000u32)),
+    ));
+    // Services are built per connection, as HFactory::service does.
+    let service_for = |signer: &Arc<RlidSigner>| {
+        RateLimitedService::new(
+            Ok200,
+            generous_user.clone(),
+            ip.clone(),
+            RLKey {
+                cookie_name: "rlid",
+                trusted_proxies: vec![],
+            },
+            signer.clone(),
+        )
+    };
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let signer = build_signer();
+    let minted = (0..40)
+        .filter(|_| {
+            // A client that reconnects for every request.
+            let rsp = serve_raw_from(&service_for(&signer), "192.0.2.1", request);
+            assert!(rsp.starts_with("HTTP/1.1 200 "), "{rsp}");
+            header_value(&rsp, "set-cookie").is_some()
+        })
+        .count();
+    // The default burst of 32, not 32 per connection.
+    assert_eq!(minted, 32);
+
+    // Another signer has a quota of its own.
+    let other = service_for(&build_signer());
+    assert!(header_value(&serve_raw_from(&other, "192.0.2.1", request), "set-cookie").is_some());
+}
+
+#[cfg(feature = "net-h1-server")]
+#[test]
+fn rlkey_ip_keys_follow_the_services_ipv6_prefix() {
+    use crate::network::http::{h1_session::new_session, ratelimit::RLKey};
+    use governor::Quota;
+    use nonzero_ext::nonzero;
+    let policy = RLKey {
+        cookie_name: "rlid",
+        trusted_proxies: vec![],
+    };
+    let peer = "2001:db8:1:2::1".parse().unwrap();
+    let mut stream = std::io::Cursor::new(Vec::new());
+    let mut req = bytes::BytesMut::from(&b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..]);
+    let mut rsp = bytes::BytesMut::new();
+    let session = new_session(&mut stream, &peer, &mut req, &mut rsp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(policy.ip_key(&session), "ip:2001:db8:1:2::");
+    assert_eq!(policy.make_key(&session), "ip:2001:db8:1:2::");
+    assert_eq!(policy.ip_key_with_prefix(&session, 48), "ip:2001:db8:1::");
+    assert_eq!(policy.make_key_with_prefix(&session, 48), "ip:2001:db8:1::");
+    assert_eq!(
+        policy.ip_bucket(&session, 48),
+        "2001:db8:1::".parse::<std::net::IpAddr>().unwrap()
+    );
+    drop(session);
+
+    // The service charges the very key RLKey derives for its prefix.
+    let (ip, _) = build_test_limiters();
+    let user = Arc::new(UserLimiter::keyed(
+        Quota::per_minute(nonzero!(1u32)).allow_burst(nonzero!(1u32)),
+    ));
+    let service = rate_limited(&user, &ip)
+        .without_rlid_cookie()
+        .with_ipv6_prefix_len(48);
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert!(serve_raw_from(&service, "2001:db8:1:2::1", request).starts_with("HTTP/1.1 200 "));
+    assert!(user.check_key(&"ip:2001:db8:1::".to_owned()).is_err());
+    assert!(user.check_key(&"ip:2001:db8:1:2::".to_owned()).is_ok());
 }
