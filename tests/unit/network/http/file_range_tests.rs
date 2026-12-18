@@ -150,7 +150,7 @@ async fn response_with_encodings(
         let path = fixture.root.join(file);
         let thresholds = (1, 64 * 1024); // Exercise on-the-fly fallback for plain.txt too.
         let streaming = (64 * 1024, 1024);
-        let options = ("inline", allow_ranges);
+        let options = ("attachment", allow_ranges);
         match protocol {
             #[cfg(feature = "net-h1-server")]
             Protocol::H1Sync => {
@@ -636,3 +636,67 @@ mod streaming_tests;
 #[cfg(all(feature = "rt-tokio", not(feature = "rt-glommio")))]
 #[path = "file_h2_io_tests.rs"]
 mod h2_io_tests;
+
+#[tokio::test(flavor = "current_thread")]
+async fn unavailable_codings_respect_identity_exclusion_and_other_sidecars() {
+    let fixture = Fixture::new();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("br, gzip, identity;q=0"),
+    );
+    for &protocol in PROTOCOLS {
+        let r = response(
+            &fixture,
+            protocol,
+            "empty.txt",
+            Method::GET,
+            headers.clone(),
+            true,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE, "{protocol:?}");
+    }
+    // Empty files are below the dynamic compression threshold.
+    std::fs::write(
+        fixture.root.join("gz/empty.txt.gz"),
+        super::encode_gzip(b"", 1).unwrap(),
+    )
+    .unwrap();
+    for &protocol in PROTOCOLS {
+        let r = response(
+            &fixture,
+            protocol,
+            "empty.txt",
+            Method::GET,
+            headers.clone(),
+            true,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{protocol:?}");
+        assert_eq!(r.headers[header::CONTENT_ENCODING], "gzip");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_compression_keeps_attachment_disposition() {
+    let fixture = Fixture::new();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    for &protocol in PROTOCOLS {
+        for method in [Method::GET, Method::HEAD] {
+            let r = response(
+                &fixture,
+                protocol,
+                "plain.txt",
+                method,
+                headers.clone(),
+                true,
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::OK, "{protocol:?}");
+            assert_eq!(r.headers[header::CONTENT_ENCODING], "gzip");
+            assert_eq!(r.headers[header::CONTENT_DISPOSITION], "attachment");
+        }
+    }
+}

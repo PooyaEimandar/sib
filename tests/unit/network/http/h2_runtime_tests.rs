@@ -74,6 +74,18 @@ impl HAsyncService for Service {
                 session.header_str("content-length", "100")?;
                 return Err(io::Error::other("handler failed after staging headers"));
             }
+            "/bad-length" | "/conflicting-lengths" => {
+                session.header_str("content-length", "1")?;
+                if session.req_path() == "/conflicting-lengths" {
+                    session.header_str("content-length", "3")?;
+                }
+                return session.body(Bytes::from_static(b"abc")).eom_async().await;
+            }
+            "/duplicate-length" => {
+                session.header_str("content-length", "5")?;
+                session.header_str("transfer-encoding", "chunked")?;
+                Bytes::from_static(b"hello")
+            }
             "/cookies" => {
                 session.header_str("set-cookie", "a=1")?;
                 session.header(
@@ -941,4 +953,28 @@ async fn h1_413_keeps_reading_the_unwanted_body_before_it_closes() {
     };
     let (result, ()) = tokio::join!(run, verify);
     result.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h1_buffered_responses_validate_lengths_before_writing() {
+    for path in ["bad-length", "conflicting-lengths"] {
+        let request =
+            format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let (reply, result) = h1_exchange(&config(), request.as_bytes()).await;
+        result.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 500"), "{reply}");
+        assert!(reply.ends_with("\r\n\r\n"), "{reply}");
+        assert_eq!(reply.to_lowercase().matches("content-length:").count(), 1);
+    }
+    let (reply, result) = h1_exchange(
+        &config(),
+        b"GET /duplicate-length HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    result.unwrap();
+    let lower = reply.to_lowercase();
+    assert_eq!(lower.matches("content-length:").count(), 1);
+    assert!(lower.contains("content-length: 5\r\n"));
+    assert!(!lower.contains("transfer-encoding:"));
+    assert!(reply.ends_with("\r\n\r\nhello"));
 }

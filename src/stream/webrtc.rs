@@ -2002,7 +2002,7 @@ impl Drop for PeerExit {
 struct MediaOut {
     mid: Option<Mid>,
     pt: Option<Pt>,
-    ticks: u64,
+    elapsed: Duration,
     /// Whether a frame was already dropped for lack of a negotiated codec.
     warned: bool,
 }
@@ -2010,10 +2010,12 @@ struct MediaOut {
 impl MediaOut {
     /// The RTP time for a frame starting now, advancing the clock past it.
     fn advance(&mut self, duration: Duration, clock: Frequency) -> MediaTime {
-        let start = self.ticks;
-        let ticks = duration.as_nanos() * u128::from(clock.get()) / 1_000_000_000;
-        self.ticks = start.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
-        MediaTime::new(start, clock)
+        // Quantize the accumulated time once per timestamp so fractional
+        // ticks from earlier frames still contribute to the clock.
+        let scaled = self.elapsed.as_nanos() * u128::from(clock.get());
+        let ticks = (scaled + 500_000_000) / 1_000_000_000;
+        self.elapsed = self.elapsed.saturating_add(duration);
+        MediaTime::new(u64::try_from(ticks).unwrap_or(u64::MAX), clock)
     }
 }
 

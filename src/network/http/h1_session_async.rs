@@ -175,24 +175,7 @@ impl<'a, S> H1SessionAsync<'a, S> {
         })
     }
 
-    /// Pick how the streamed body is delimited and set the framing headers:
-    /// no body for HEAD, 1xx, 204 and 304; Content-Length when the handler set
-    /// one; otherwise chunked for HTTP/1.1, and for HTTP/1.0 (which has no
-    /// chunked encoding) a body that ends when the connection closes.
-    fn prepare_h1_streaming(&mut self) -> std::io::Result<()> {
-        self.h1_streaming = true;
-        self.h1_streaming_headers_sent = false;
-        self.h1_streaming_remaining = None;
-        if self.response_must_not_have_body() {
-            // A HEAD response may keep the Content-Length of the GET response.
-            if self.method != Method::HEAD {
-                self.rsp_headers.remove(header::CONTENT_LENGTH);
-            }
-            self.rsp_headers.remove(header::TRANSFER_ENCODING);
-            self.h1_stream_body = StreamBody::Empty;
-            return Ok(());
-        }
-
+    fn response_length(&self) -> std::io::Result<Option<u64>> {
         let mut length = None;
         for value in self.rsp_headers.get_all(header::CONTENT_LENGTH) {
             let value = value.to_str().map_err(std::io::Error::other)?.trim();
@@ -211,6 +194,23 @@ impl<'a, S> H1SessionAsync<'a, S> {
             }
             length = Some(parsed);
         }
+        Ok(length)
+    }
+
+    /// Pick how the streamed body is delimited and set the framing headers:
+    /// no body for HEAD, 1xx, 204 and 304; Content-Length when the handler set
+    /// one; otherwise chunked for HTTP/1.1, and for HTTP/1.0 (which has no
+    /// chunked encoding) a body that ends when the connection closes.
+    fn prepare_h1_streaming(&mut self) -> std::io::Result<()> {
+        self.h1_streaming = true;
+        self.h1_streaming_headers_sent = false;
+        self.h1_streaming_remaining = None;
+        if self.prepare_bodyless_response(None)? {
+            self.h1_stream_body = StreamBody::Empty;
+            return Ok(());
+        }
+
+        let length = self.response_length()?;
         self.h1_streaming_remaining = length;
         if let Some(length) = length {
             // Exactly one framing mechanism, and one canonical length field.
@@ -291,13 +291,25 @@ impl<'a, S> H1SessionAsync<'a, S> {
         head
     }
 
-    #[inline]
-    fn response_must_not_have_body(&self) -> bool {
-        let code = self.rsp_status.as_u16();
-        self.method == Method::HEAD
-            || (100..200).contains(&code)
+    // HEAD can describe a GET body that was never buffered. A streamed
+    // response without an explicit length has no known size to advertise.
+    fn prepare_bodyless_response(&mut self, buffered_len: Option<u64>) -> std::io::Result<bool> {
+        if self.rsp_status.is_informational()
             || self.rsp_status == StatusCode::NO_CONTENT
             || self.rsp_status == StatusCode::NOT_MODIFIED
+        {
+            self.rsp_headers.remove(header::CONTENT_LENGTH);
+        } else if self.method == Method::HEAD {
+            if let Some(length) = self.response_length()?.or(buffered_len) {
+                self.rsp_headers
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            }
+        } else {
+            return Ok(false);
+        }
+        self.rsp_headers.remove(header::TRANSFER_ENCODING);
+        self.rsp_body = Bytes::new();
+        Ok(true)
     }
 
     #[cfg(feature = "net-ws-server")]
@@ -636,32 +648,20 @@ where
             return Err(std::io::Error::other("response already started"));
         }
 
-        // HEAD describes the GET representation. 1xx/204 forbid Content-Length;
-        // omit it on 304 rather than inventing a zero-length representation.
-        if self.response_must_not_have_body() {
-            if self.rsp_status.is_informational()
-                || self.rsp_status == StatusCode::NO_CONTENT
-                || self.rsp_status == StatusCode::NOT_MODIFIED
+        let actual = self.rsp_body.len() as u64;
+        if !self.prepare_bodyless_response(Some(actual))? {
+            if self
+                .response_length()?
+                .is_some_and(|length| length != actual)
             {
-                self.rsp_headers.remove(header::CONTENT_LENGTH);
-            } else if !self.rsp_headers.contains_key(header::CONTENT_LENGTH) {
-                self.rsp_headers.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&self.rsp_body.len().to_string())
-                        .map_err(std::io::Error::other)?,
-                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Content-Length does not match buffered body",
+                ));
             }
-            self.rsp_body = Bytes::new();
+            self.rsp_headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(actual));
             self.rsp_headers.remove(header::TRANSFER_ENCODING);
-        } else {
-            // Ensure Content-Length cause we’re not doing chunked responses here
-            if !self.rsp_headers.contains_key(header::CONTENT_LENGTH) {
-                let len = self.rsp_body.len().to_string();
-                self.rsp_headers.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&len).map_err(std::io::Error::other)?,
-                );
-            }
         }
 
         let head = self.response_head();

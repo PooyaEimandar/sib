@@ -913,17 +913,18 @@ fn select<S: Session>(session: &S, info: &FileInfo, opts: &ServeOptions<'_>) -> 
                 .mime_type
                 .parse()
                 .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-            choose_encoding(&val, &mime_type, encoding_order)
+            let (min, max) = opts.compress_sizes;
+            let can_compress = (min..=max).contains(&info.original.stamp.size);
+            // Negotiate only representations we can actually serve. If the
+            // preferred coding is missing, another sidecar may still match.
+            let available = encoding_order
+                .iter()
+                .filter(|enc| can_compress || selected_file_version(info, enc).is_some());
+            choose_encoding(&val, &mime_type, available)
         }
         _ => EncodingType::None,
     };
-    let (min_size, max_size) = opts.compress_sizes;
-    let size = info.original.stamp.size;
-    let can_compress = size >= min_size && size <= max_size && range.is_none();
-    Selection {
-        encoding: available_file_encoding(info, encoding, can_compress),
-        range,
-    }
+    Selection { encoding, range }
 }
 
 // Decide the response. `dynamic` is the on-the-fly compressed representation
@@ -988,6 +989,10 @@ fn plan<S: Session>(
 
     let head = session.req_method() == http::Method::HEAD;
     let content_type = HeaderValue::from_str(&info.mime_type).map_err(std::io::Error::other)?;
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(opts.content_disposition).map_err(std::io::Error::other)?,
+    );
     let Some(version) = selected else {
         let Some(dynamic) = dynamic else {
             return Err(std::io::Error::other("no file representation to serve"));
@@ -1037,10 +1042,6 @@ fn plan<S: Session>(
 
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::LAST_MODIFIED, last_modified);
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(opts.content_disposition).map_err(std::io::Error::other)?,
-    );
     headers.insert(header::ETAG, etag_value);
 
     let (status, start, end) = if let ByteRange::Satisfiable(r) = range {
@@ -1560,27 +1561,6 @@ pub async fn serve_h3<S: Session>(
     .await
 }
 
-// Compression may fall back to identity when no sidecar exists and the file
-// is outside the on-the-fly size limits. Preconditions must use that actual ETag.
-fn available_file_encoding(
-    file_info: &FileInfo,
-    encoding: EncodingType,
-    can_compress: bool,
-) -> EncodingType {
-    match encoding {
-        EncodingType::Br { .. } if file_info.br_info.is_none() && !can_compress => {
-            EncodingType::None
-        }
-        EncodingType::Gzip { .. } if file_info.gz_info.is_none() && !can_compress => {
-            EncodingType::None
-        }
-        EncodingType::Zstd { .. } if file_info.zstd_info.is_none() && !can_compress => {
-            EncodingType::None
-        }
-        other => other,
-    }
-}
-
 // Called only after confirming that the file exists. Repeated field lines form
 // one list. Invalid syntax fails closed, including a wildcard mixed with tags.
 fn if_match_satisfied(headers: &HeaderMap, target: &str) -> bool {
@@ -1825,7 +1805,11 @@ pub fn safe_join(root: &Path, req_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-fn choose_encoding(accept: &HeaderValue, mime: &Mime, order: &[EncodingType]) -> EncodingType {
+fn choose_encoding<'a>(
+    accept: &HeaderValue,
+    mime: &Mime,
+    order: impl IntoIterator<Item = &'a EncodingType>,
+) -> EncodingType {
     let accept_str = match accept.to_str() {
         Ok(s) => s,
         Err(_) => return EncodingType::None,
@@ -1836,7 +1820,7 @@ fn choose_encoding(accept: &HeaderValue, mime: &Mime, order: &[EncodingType]) ->
         && (mime.subtype() == mime::SVG || mime.suffix() == Some(mime::XML));
 
     // Media and an empty preference list still need identity negotiation.
-    let order: &[EncodingType] = if is_media && !is_svg { &[] } else { order };
+    let order = order.into_iter().filter(|_| !is_media || is_svg);
 
     #[derive(Copy, Clone)]
     struct Pref {

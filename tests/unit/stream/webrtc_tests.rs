@@ -1131,3 +1131,24 @@ fn session_slots_never_exceed_the_limit() {
     // zero means unlimited
     assert!(try_reserve(&counter, 0));
 }
+
+#[test]
+fn rtp_clock_preserves_fractional_ticks_across_frames() {
+    use super::{Duration, Frequency, MediaOut, MediaTime};
+
+    let mut video = MediaOut::default();
+    let clock = Frequency::NINETY_KHZ;
+    let frame = Duration::from_nanos(16_666_666);
+    for i in 0..=3600 {
+        assert_eq!(video.advance(frame, clock), MediaTime::new(i * 1500, clock));
+    }
+
+    let mut audio = MediaOut::default();
+    let clock = Frequency::FORTY_EIGHT_KHZ;
+    for i in 0..=50 {
+        assert_eq!(
+            audio.advance(Duration::from_millis(20), clock),
+            MediaTime::new(i * 960, clock)
+        );
+    }
+}
